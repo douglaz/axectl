@@ -200,6 +200,25 @@ pub struct DeviceStats {
     pub wifi_rssi: Option<i32>,
     pub voltage: Option<f64>,
     pub frequency: Option<u32>,
+    /// Core voltage setting in mV.
+    #[serde(default)]
+    pub core_voltage_mv: Option<f64>,
+    /// Measured core voltage in mV.
+    #[serde(default)]
+    pub core_voltage_actual_mv: Option<f64>,
+    #[serde(default)]
+    pub pool_connected: Option<bool>,
+}
+
+impl DeviceStats {
+    /// See [`health_warnings`].
+    pub fn health_warnings(&self) -> Vec<String> {
+        health_warnings(
+            self.core_voltage_mv,
+            self.core_voltage_actual_mv,
+            self.pool_connected,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -228,7 +247,7 @@ pub struct TypeSummary {
 // API Response Models (matches AxeOS API)
 
 /// Unified device info for internal use - converted from device-specific responses
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SystemInfoResponse {
     pub asic_model: String,
     pub board_version: String,
@@ -242,11 +261,43 @@ pub struct SystemInfoResponse {
     pub pool_port: u16,
     pub pool_user: String,
     pub frequency: u32,
+    /// Input (supply) voltage in mV, as the firmware's `voltage` field reports it.
     pub voltage: f64,
+    /// Fan speed in percent (firmware `fanspeed`).
     pub fanspeed: u32,
     pub temp: f64,
     pub power: f64,
     pub running_time: u64,
+    /// Input (supply) voltage in mV; same value as `voltage`, named for what it is.
+    #[serde(default)]
+    pub input_voltage_mv: Option<f64>,
+    /// Fan speed in percent; same value as `fanspeed`.
+    #[serde(default)]
+    pub fan_percent: Option<f64>,
+    #[serde(default)]
+    pub fan_rpm: Option<u32>,
+    /// Core voltage setting in mV (firmware `coreVoltage`).
+    #[serde(default)]
+    pub core_voltage_mv: Option<f64>,
+    /// Measured core voltage in mV (firmware `coreVoltageActual`).
+    #[serde(default)]
+    pub core_voltage_actual_mv: Option<f64>,
+    #[serde(default)]
+    pub pool_connected: Option<bool>,
+    #[serde(default)]
+    pub using_fallback_pool: Option<bool>,
+    #[serde(default)]
+    pub fallback_pool_url: Option<String>,
+    #[serde(default)]
+    pub fallback_pool_port: Option<u16>,
+    #[serde(default)]
+    pub fallback_pool_user: Option<String>,
+    #[serde(default)]
+    pub shares_accepted: Option<u64>,
+    #[serde(default)]
+    pub shares_rejected: Option<u64>,
+    #[serde(default)]
+    pub reject_percent: Option<f64>,
 }
 
 /// Unified device stats for internal use - converted from device-specific responses
@@ -277,26 +328,105 @@ pub struct AsicResponse {
     pub large_core_count: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct SystemUpdateRequest {
-    #[serde(rename = "ssid", skip_serializing_if = "Option::is_none")]
-    pub ssid: Option<String>,
-    #[serde(rename = "password", skip_serializing_if = "Option::is_none")]
-    pub password: Option<String>,
-    #[serde(rename = "hostname", skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
-    #[serde(rename = "poolurl", skip_serializing_if = "Option::is_none")]
-    pub pool_url: Option<String>,
-    #[serde(rename = "poolport", skip_serializing_if = "Option::is_none")]
-    pub pool_port: Option<u16>,
-    #[serde(rename = "pooluser", skip_serializing_if = "Option::is_none")]
-    pub pool_user: Option<String>,
-    #[serde(rename = "frequencyvalue", skip_serializing_if = "Option::is_none")]
-    pub frequency_value: Option<u32>,
-    #[serde(rename = "voltagevalue", skip_serializing_if = "Option::is_none")]
-    pub voltage_value: Option<f64>,
-    #[serde(rename = "fanspeed", skip_serializing_if = "Option::is_none")]
-    pub fan_speed: Option<u32>,
+/// Deserialize a whole number that newer firmware may send as a float (`525.0`).
+pub(crate) fn de_u32_lenient<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f64::deserialize(deserializer)?;
+    if value.is_finite() && value >= 0.0 && value <= f64::from(u32::MAX) {
+        Ok(value.round() as u32)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "expected a non-negative number, got {value}"
+        )))
+    }
+}
+
+/// Deserialize a flag that firmware sends as `true`/`false` or `1`/`0`; absent or other means unknown.
+pub(crate) fn de_opt_flag<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Bool(b)) => Some(b),
+        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0),
+        _ => None,
+    })
+}
+
+/// Deserialize a value that firmware sends as a string ("13.4G") or a number (AxeOS 2.14+,
+/// NerdQAxe++ v1.1 send `bestDiff` as a number).
+pub(crate) fn de_opt_string_lenient<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::String(s)) => Some(s),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+/// Whether a pool is connected, from whichever field the firmware reports:
+/// `isStratumConnected` (NerdQAxe++ v1.0), `stratum.pools[].connected` (NerdQAxe++ v1.1) or
+/// AxeOS `poolConnectionInfo`, which holds "IPv4"/"IPv6" (plus a TLS suffix) while connected
+/// and "Not Connected" or an error text ("SV2: Pool unreachable", "Connection failed") otherwise.
+pub(crate) fn pool_connected_from(
+    is_stratum_connected: Option<bool>,
+    stratum: Option<&Value>,
+    pool_connection_info: Option<&str>,
+) -> Option<bool> {
+    if is_stratum_connected.is_some() {
+        return is_stratum_connected;
+    }
+    if let Some(pools) = stratum
+        .and_then(|s| s.get("pools"))
+        .and_then(Value::as_array)
+        .filter(|pools| !pools.is_empty())
+    {
+        return Some(
+            pools
+                .iter()
+                .any(|p| p.get("connected").and_then(Value::as_bool) == Some(true)),
+        );
+    }
+    match pool_connection_info {
+        Some(text) if text.starts_with("IPv4") || text.starts_with("IPv6") => Some(true),
+        Some(text) if !text.is_empty() => Some(false),
+        _ => None,
+    }
+}
+
+/// Share of rejected shares in percent, if any shares were submitted.
+pub fn reject_percent(accepted: u64, rejected: u64) -> Option<f64> {
+    let total = accepted + rejected;
+    (total > 0).then(|| rejected as f64 * 100.0 / total as f64)
+}
+
+/// `list` flags a device whose core voltage reads more than 5% below its setting.
+pub const CORE_VOLTAGE_LOW_RATIO: f64 = 0.95;
+
+/// Warnings that make a device stand out in `list`: core voltage well below its
+/// setting (actual under 95% of set) or a disconnected pool.
+pub fn health_warnings(
+    core_voltage_mv: Option<f64>,
+    core_voltage_actual_mv: Option<f64>,
+    pool_connected: Option<bool>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let (Some(set), Some(actual)) = (core_voltage_mv, core_voltage_actual_mv)
+        && set > 0.0
+        && actual < set * CORE_VOLTAGE_LOW_RATIO
+    {
+        warnings.push(format!("core voltage low: {actual:.0} of {set:.0} mV"));
+    }
+    if pool_connected == Some(false) {
+        warnings.push("pool disconnected".to_string());
+    }
+    warnings
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -353,6 +483,9 @@ impl DeviceStats {
             wifi_rssi: info.wifi_rssi,
             voltage: Some(info.voltage),
             frequency: Some(info.frequency),
+            core_voltage_mv: info.core_voltage_mv,
+            core_voltage_actual_mv: info.core_voltage_actual_mv,
+            pool_connected: info.pool_connected,
         }
     }
 }
@@ -772,6 +905,7 @@ mod tests {
             temp: 65.5,
             power: 15.8,
             running_time: 3600,
+            ..Default::default()
         };
 
         let device_type = DeviceType::from(&system_info);
@@ -798,6 +932,7 @@ mod tests {
             temp: 65.5,
             power: 15.8,
             running_time: 3600,
+            ..Default::default()
         };
 
         let system_stats = SystemStatsResponse {
@@ -868,6 +1003,9 @@ mod tests {
             wifi_rssi: None,
             voltage: None,
             frequency: None,
+            core_voltage_mv: None,
+            core_voltage_actual_mv: None,
+            pool_connected: None,
         });
 
         let summary = SwarmSummary::from_devices(&devices);
@@ -880,6 +1018,75 @@ mod tests {
         assert_eq!(summary.average_temperature, 65.5);
         // Shares tracking removed, check efficiency instead
         assert!(summary.average_efficiency > 0.0);
+    }
+
+    #[test]
+    fn test_health_warnings_threshold() {
+        // nerdqaxe4 on 2026-12-07: 998 mV actual against 1150 mV set
+        let low = health_warnings(Some(1150.0), Some(998.0), Some(true));
+        assert_eq!(low, vec!["core voltage low: 998 of 1150 mV".to_string()]);
+        // within 5% of the setting is normal regulation
+        assert!(health_warnings(Some(1150.0), Some(1100.0), Some(true)).is_empty());
+        assert_eq!(
+            health_warnings(None, None, Some(false)),
+            vec!["pool disconnected".to_string()]
+        );
+        // older firmware without these fields shows nothing
+        assert!(health_warnings(None, None, None).is_empty());
+    }
+
+    #[test]
+    fn test_live_field_names_parse() -> anyhow::Result<()> {
+        let nerdqaxe = crate::api::fake_device::nerdqaxe_v1_0_info().to_string();
+        let info = DeviceResponse::from_json(&nerdqaxe)?.to_unified_info();
+        assert_eq!(info.core_voltage_mv, Some(1150.0));
+        assert_eq!(info.core_voltage_actual_mv, Some(998.0));
+        assert_eq!(info.input_voltage_mv, Some(12187.5));
+        assert_eq!(info.fan_rpm, Some(1719));
+        assert_eq!(info.pool_connected, Some(true));
+        assert_eq!(info.using_fallback_pool, Some(false));
+        assert_eq!(info.fallback_pool_url.as_deref(), Some(""));
+
+        // AxeOS v2.15 reports frequency and fan percentage as floats and flags as 0/1
+        let axeos = crate::api::fake_device::axeos_v2_15_info().to_string();
+        let info = DeviceResponse::from_json(&axeos)?.to_unified_info();
+        assert_eq!(info.frequency, 525);
+        assert_eq!(info.fanspeed, 48);
+        assert_eq!(info.using_fallback_pool, Some(false));
+        // poolConnectionInfo "IPv4" means connected
+        assert_eq!(info.pool_connected, Some(true));
+        assert_eq!(
+            info.fallback_pool_url.as_deref(),
+            Some("backup.example.com")
+        );
+        let stats = DeviceResponse::from_json(&axeos)?.to_unified_stats();
+        assert_eq!(stats.best_difficulty.as_deref(), Some("1234567890"));
+
+        let mut disconnected = crate::api::fake_device::axeos_v2_15_info();
+        for text in [
+            "Not Connected",
+            "SV2: Pool unreachable",
+            "Connection failed",
+        ] {
+            disconnected["poolConnectionInfo"] = serde_json::json!(text);
+            let info = DeviceResponse::from_json(&disconnected.to_string())?.to_unified_info();
+            assert_eq!(info.pool_connected, Some(false), "{text}");
+        }
+        disconnected["poolConnectionInfo"] = serde_json::json!("IPv6 (TLS)");
+        let info = DeviceResponse::from_json(&disconnected.to_string())?.to_unified_info();
+        assert_eq!(info.pool_connected, Some(true));
+
+        // NerdQAxe++ v1.1 reports pool state per pool under "stratum"
+        let mut v1_1 = crate::api::fake_device::nerdqaxe_v1_0_info();
+        if let Some(fields) = v1_1.as_object_mut() {
+            fields.remove("isStratumConnected");
+        }
+        v1_1["bestDiff"] = serde_json::json!(13400000000u64);
+        v1_1["stratum"] =
+            serde_json::json!({"pools": [{"connected": false}, {"connected": false}]});
+        let info = DeviceResponse::from_json(&v1_1.to_string())?.to_unified_info();
+        assert_eq!(info.pool_connected, Some(false));
+        Ok(())
     }
 
     #[test]
@@ -984,6 +1191,9 @@ mod tests {
             wifi_rssi: None,
             voltage: None,
             frequency: None,
+            core_voltage_mv: None,
+            core_voltage_actual_mv: None,
+            pool_connected: None,
         });
 
         devices[2].stats = Some(DeviceStats {
@@ -999,6 +1209,9 @@ mod tests {
             wifi_rssi: None,
             voltage: None,
             frequency: None,
+            core_voltage_mv: None,
+            core_voltage_actual_mv: None,
+            pool_connected: None,
         });
 
         // Filter and create summary for BitaxeMax devices

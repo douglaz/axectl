@@ -55,6 +55,9 @@ struct DeviceTableRow {
     uptime: String,
     #[tabled(rename = "Pool")]
     pool: String,
+    /// Core voltage more than 5% below its setting, or pool disconnected.
+    #[tabled(rename = "Health")]
+    health: String,
 }
 
 #[derive(Tabled)]
@@ -382,6 +385,8 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
                                             name = device.name
                                         )
                                     })?;
+                                device_json["warnings"] =
+                                    serde_json::json!(stats.health_warnings());
                             }
                             Ok(device_json)
                         })
@@ -527,9 +532,11 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
                                     )
                                     .to_string(),
                                     power: format_power(stats.power_watts),
-                                    fan_speed: format!("{rpm}", rpm = stats.fan_speed_rpm),
+                                    // The firmware's fanspeed field is a percentage.
+                                    fan_speed: format!("{percent}%", percent = stats.fan_speed_rpm),
                                     uptime: format_uptime(stats.uptime_seconds),
                                     pool: stats.pool_url.as_deref().unwrap_or("-").to_string(),
+                                    health: health_cell(stats, args.color),
                                 }
                             } else {
                                 DeviceTableRow {
@@ -543,6 +550,7 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
                                     fan_speed: "-".to_string(),
                                     uptime: "-".to_string(),
                                     pool: "-".to_string(),
+                                    health: "-".to_string(),
                                 }
                             }
                         })
@@ -757,6 +765,22 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// "OK", or the device's warnings (highlighted when color is on).
+fn health_cell(stats: &crate::api::DeviceStats, color: bool) -> String {
+    use colored::Colorize;
+
+    let warnings = stats.health_warnings();
+    if warnings.is_empty() {
+        return "OK".to_string();
+    }
+    let text = format!("⚠ {list}", list = warnings.join(", "));
+    if color {
+        text.yellow().bold().to_string()
+    } else {
+        text
+    }
 }
 
 async fn collect_device_stats(device: &crate::api::DeviceInfo) -> Result<crate::api::DeviceStats> {

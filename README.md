@@ -169,7 +169,8 @@ axectl discover --format json
 ### Device Management
 
 ```bash
-# List all devices
+# List all devices (the Health column flags a core voltage more than 5% below its
+# setting, or a disconnected pool)
 axectl list
 
 # Show detailed statistics
@@ -201,7 +202,7 @@ axectl monitor --format json > monitoring_log.json
 # Show current device configuration
 axectl control bitaxe-401 show-config
 
-# Set fan speed to 80%
+# Set fan speed to 80% (switches the fan to manual control)
 axectl control bitaxe-401 set-fan-speed 80
 
 # Restart a device
@@ -210,9 +211,24 @@ axectl control 192.168.1.100 restart
 # Scan for WiFi networks
 axectl control bitaxe-gamma wifi-scan
 
-# Update device settings
-axectl control bitaxe-401 update-settings '{"pool_url": "stratum+tcp://new.pool:4334"}'
+# Update device settings (keys are the firmware's own setting names)
+axectl control bitaxe-401 update-settings '{"stratumURL": "new.pool", "stratumPort": 4334}'
+
+# Pool, WiFi and hostname changes take effect after a restart on most firmware;
+# --restart restarts the device once it has applied the change
+axectl control bitaxe-401 update-settings '{"stratumUser": "bc1qyouraddress.bitaxe-401"}' --restart
 ```
+
+**Settings writes are checked.** After every write axectl reads `/api/system/info` back and
+reports each device as `updated`, `not applied (device ignored it)` or `error`, and exits
+non-zero unless every device applied the change. Firmware ignores setting names it does not
+know, so `update-settings` only accepts the firmware's names, for example `stratumURL`,
+`stratumPort`, `stratumUser`, `stratumPassword`, `fallbackStratumURL`, `fallbackStratumPort`,
+`fallbackStratumUser`, `fallbackStratumPassword`, `ssid`, `wifiPass`, `hostname`, `frequency`
+(MHz), `coreVoltage` (mV), `fanspeed` (manual fan %) and `autofanspeed`. Older names such as
+`pool_url`, `poolurl`, `pooluser`, `frequencyvalue` or `voltagevalue` are refused with the
+name to use instead, and nothing is sent. On AxeOS 2.15 and later the pool keys are sent as
+that firmware's `pools` entries.
 
 ### Bulk Operations
 
@@ -230,7 +246,8 @@ axectl bulk show-config --ip-address 192.168.1.100 --ip-address 192.168.1.101
 
 # Update bitcoin address across all devices (automatically appends hostname)
 axectl bulk update-bitcoin-address bc1qnewaddress --all --force
-# Result: Each device's pool_user becomes "bc1qnewaddress.hostname"
+# Result: Each device's pool user (stratumUser) becomes "bc1qnewaddress.hostname"
+# Add --restart to restart the devices that applied it (the pool user takes effect after a restart)
 
 # Update bitcoin address for specific device type
 axectl bulk update-bitcoin-address bc1qnewaddress --device-type bitaxe-gamma --force
@@ -259,9 +276,9 @@ axectl bulk update-firmware http://example.com/firmware.bin --all --parallel 5 -
 axectl bulk update-bitcoin-address bc1qyouraddress --all --force
 
 # Result for each device:
-# Device "bitaxe" → pool_user = "bc1qyouraddress.bitaxe"
-# Device "nerdqaxe4" → pool_user = "bc1qyouraddress.nerdqaxe4"
-# Device "Bitaxe3" → pool_user = "bc1qyouraddress.Bitaxe3"
+# Device "bitaxe" → stratumUser = "bc1qyouraddress.bitaxe"
+# Device "nerdqaxe4" → stratumUser = "bc1qyouraddress.nerdqaxe4"
+# Device "Bitaxe3" → stratumUser = "bc1qyouraddress.Bitaxe3"
 
 # This convention is standard for mining pools to track individual workers
 ```
@@ -274,7 +291,7 @@ axectl bulk show-config --device-type bitaxe-ultra
 # 2. Review the configuration output
 # 3. Make informed decisions about what to change
 # 4. Apply updates with confidence
-axectl bulk update-settings '{"pool_url": "stratum+tcp://new.pool:4334"}' --device-type bitaxe-ultra --force
+axectl bulk update-settings '{"stratumURL": "new.pool", "stratumPort": 4334}' --device-type bitaxe-ultra --force
 ```
 
 ## 🔧 Advanced Usage

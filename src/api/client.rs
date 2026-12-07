@@ -1,15 +1,20 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, ClientBuilder};
 use std::time::Duration;
 use url::Url;
 
 use super::models::*;
+use super::settings::{FieldResult, SettingsUpdate, WriteOutcome};
+
+/// Attempts for reads around a settings write, and for reading back a value that settles late.
+const REQUEST_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct AxeOsClient {
     client: Client,
     base_url: String,
     timeout: Duration,
+    retry_delay: Duration,
 }
 
 impl AxeOsClient {
@@ -38,7 +43,14 @@ impl AxeOsClient {
             client,
             base_url,
             timeout,
+            retry_delay: Duration::from_secs(2),
         })
+    }
+
+    /// Pause between retried reads (default 2 s).
+    pub fn with_retry_delay(mut self, retry_delay: Duration) -> Self {
+        self.retry_delay = retry_delay;
+        self
     }
 
     // Test if the device is reachable and running AxeOS
@@ -181,39 +193,109 @@ impl AxeOsClient {
         Ok(asic)
     }
 
-    // Update system settings
-    pub async fn update_system(&self, request: SystemUpdateRequest) -> Result<CommandResult> {
-        let url = format!("{}/api/system", self.base_url);
+    /// Raw `/api/system/info` answer, as the firmware sent it.
+    pub async fn get_info_json(&self) -> Result<serde_json::Value> {
+        let url = format!("{base}/api/system/info", base = self.base_url);
 
         let response = self
             .client
-            .patch(&url)
-            .json(&request)
+            .get(&url)
             .send()
             .await
-            .context("Failed to send update request to device")?;
+            .context("Failed to send request to device")?;
 
-        let result = if response.status().is_success() {
-            CommandResult {
-                success: true,
-                message: "System settings updated successfully".to_string(),
-                data: None,
-                timestamp: chrono::Utc::now(),
-            }
-        } else {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            CommandResult {
-                success: false,
-                message: format!("Failed to update system settings: {error_text}"),
-                data: None,
-                timestamp: chrono::Utc::now(),
-            }
-        };
+        if !response.status().is_success() {
+            bail!("HTTP error: {status}", status = response.status());
+        }
 
-        Ok(result)
+        response
+            .json()
+            .await
+            .context("Failed to parse device info response")
+    }
+
+    /// `get_info_json` with retries, for links that drop for a few seconds.
+    pub async fn get_info_json_retrying(&self) -> Result<serde_json::Value> {
+        let mut last_error = anyhow!("device info was not requested");
+        for attempt in 1..=REQUEST_ATTEMPTS {
+            match self.get_info_json().await {
+                Ok(info) => return Ok(info),
+                Err(e) => last_error = e,
+            }
+            if attempt < REQUEST_ATTEMPTS {
+                tokio::time::sleep(self.retry_delay).await;
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Send a PATCH body. Only a request that never reached the device is retried.
+    async fn patch_settings(&self, body: &serde_json::Value) -> Result<()> {
+        let url = format!("{base}/api/system", base = self.base_url);
+        let mut attempt = 1;
+        loop {
+            match self.client.patch(&url).json(body).send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    if status.is_success() {
+                        return Ok(());
+                    }
+                    let error_text = response.text().await.unwrap_or_default();
+                    bail!("device answered HTTP {status}: {error_text}");
+                }
+                Err(e) if e.is_connect() && attempt < REQUEST_ATTEMPTS => {
+                    attempt += 1;
+                    tokio::time::sleep(self.retry_delay).await;
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e).context("Failed to send settings to device"));
+                }
+            }
+        }
+    }
+
+    /// Write settings, then read them back and compare each written field.
+    pub async fn write_settings(&self, update: &SettingsUpdate) -> WriteOutcome {
+        match self.get_info_json_retrying().await {
+            Ok(current) => self.write_settings_with_current(&current, update).await,
+            Err(e) => WriteOutcome::error(format!(
+                "could not read the current settings, nothing was sent: {e:#}"
+            )),
+        }
+    }
+
+    /// Like `write_settings`, given the device's current `/api/system/info` answer.
+    pub async fn write_settings_with_current(
+        &self,
+        current: &serde_json::Value,
+        update: &SettingsUpdate,
+    ) -> WriteOutcome {
+        let body = update.patch_body(current);
+
+        if let Err(e) = self.patch_settings(&body).await {
+            return WriteOutcome::error(format!("write failed: {e:#}"));
+        }
+
+        // Some values (the fan percentage in use) settle a moment after the write.
+        let mut checks = Vec::new();
+        for attempt in 1..=REQUEST_ATTEMPTS {
+            let after = match self.get_info_json_retrying().await {
+                Ok(info) => info,
+                Err(e) => {
+                    return WriteOutcome::error(format!(
+                        "write sent, but reading the settings back failed: {e:#}"
+                    ));
+                }
+            };
+            checks = update.check_against(current, &after);
+            let pending = checks.iter().any(|c| c.result == FieldResult::NotApplied);
+            if !pending || attempt == REQUEST_ATTEMPTS {
+                break;
+            }
+            tokio::time::sleep(self.retry_delay).await;
+        }
+
+        WriteOutcome::from_checks(checks, update.boot_only_keys())
     }
 
     // Restart the system
@@ -351,23 +433,21 @@ impl AxeOsClient {
         Ok(result)
     }
 
-    // Helper method to set fan speed
+    /// Switch the device to manual fan control at `speed_percent`, verified by read-back.
     pub async fn set_fan_speed(&self, speed_percent: u8) -> Result<CommandResult> {
-        if speed_percent > 100 {
-            return Ok(CommandResult {
-                success: false,
-                message: "Fan speed must be between 0 and 100 percent".to_string(),
-                data: None,
-                timestamp: chrono::Utc::now(),
-            });
-        }
-
-        let request = SystemUpdateRequest {
-            fan_speed: Some(speed_percent as u32),
-            ..Default::default()
+        let update = match SettingsUpdate::fan_speed(speed_percent) {
+            Ok(update) => update,
+            Err(e) => {
+                return Ok(CommandResult {
+                    success: false,
+                    message: e.to_string(),
+                    data: None,
+                    timestamp: chrono::Utc::now(),
+                });
+            }
         };
 
-        self.update_system(request).await
+        Ok(self.write_settings(&update).await.to_command_result())
     }
 
     // Helper method to get complete device info and stats
@@ -392,6 +472,9 @@ impl AxeOsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::fake_device::{FakeDevice, FakeFirmware, axeos_v2_15_info, nerdqaxe_v1_0_info};
+    use crate::api::settings::WriteStatus;
+    use serde_json::json;
 
     #[test]
     fn test_client_creation() -> Result<()> {
@@ -475,26 +558,173 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_set_fan_speed_success() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("PATCH", "/api/system")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"success": true, "message": "Fan speed set to 75%"}"#)
-            .create_async()
+    async fn test_set_fan_speed_success() -> Result<()> {
+        let device = FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::NerdQaxeV1_0).await?;
+        let client = fast_client(&device)?;
+        let result = client.set_fan_speed(75).await?;
+
+        assert!(result.success, "{message}", message = result.message);
+        assert!(result.message.starts_with("updated"), "{}", result.message);
+        assert_eq!(
+            device.patches()?,
+            vec![json!({"autofanspeed": 0, "fanspeed": 75})]
+        );
+        Ok(())
+    }
+
+    fn fast_client(device: &FakeDevice) -> Result<AxeOsClient> {
+        Ok(AxeOsClient::new(&device.url)?.with_retry_delay(Duration::from_millis(10)))
+    }
+
+    #[tokio::test]
+    async fn test_pool_user_write_uses_real_key_and_reads_back() -> Result<()> {
+        let device = FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::NerdQaxeV1_0).await?;
+        let client = fast_client(&device)?;
+        let outcome = client
+            .write_settings(&SettingsUpdate::pool_user("bc1qnew.nerdqaxe12"))
             .await;
 
-        let client = AxeOsClient::new(&server.url()).unwrap();
-        let result = client.set_fan_speed(75).await.unwrap();
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Updated,
+            "{}",
+            outcome.summary()
+        );
+        assert_eq!(
+            device.patches()?,
+            vec![json!({"stratumUser": "bc1qnew.nerdqaxe12"})]
+        );
+        assert_eq!(
+            outcome.fields[0].read_back,
+            Some(json!("bc1qnew.nerdqaxe12"))
+        );
+        // NerdQAxe++ v1.0 loads pool settings at boot
+        assert_eq!(
+            outcome.restart_required_for,
+            vec!["stratumUser".to_string()]
+        );
+        assert_eq!(device.restarts()?, 0);
+        Ok(())
+    }
 
-        mock.assert_async().await;
-        assert!(result.success);
+    #[tokio::test]
+    async fn test_device_ignoring_keys_is_not_reported_as_success() -> Result<()> {
+        // Answers 200 to every PATCH but stores nothing, like firmware given unknown keys.
+        let device =
+            FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::IgnoresEverything).await?;
+        let client = fast_client(&device)?;
+        let outcome = client
+            .write_settings(&SettingsUpdate::pool_user("bc1qnew.nerdqaxe12"))
+            .await;
+
+        assert_eq!(outcome.status, WriteStatus::NotApplied);
+        assert!(!outcome.is_updated());
+        assert!(outcome.restart_required_for.is_empty());
+        assert_eq!(
+            outcome.fields[0].read_back,
+            Some(json!("bc1qold.nerdqaxe12"))
+        );
+        let result = outcome.to_command_result();
+        assert!(!result.success);
         assert!(
             result
                 .message
-                .contains("System settings updated successfully")
+                .starts_with("not applied (device ignored it)")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_readback_mismatch_reports_device_value() -> Result<()> {
+        let mut info = nerdqaxe_v1_0_info();
+        info["frequency"] = json!(600);
+        // The device stores a different frequency from the one sent.
+        let device = FakeDevice::start(info, FakeFirmware::Clamps("frequency", json!(575))).await?;
+        let client = fast_client(&device)?;
+        let update = SettingsUpdate::from_json_str(r#"{"frequency": 650, "coreVoltage": 1200}"#)?;
+        let outcome = client.write_settings(&update).await;
+
+        assert_eq!(outcome.status, WriteStatus::NotApplied);
+        let frequency = outcome
+            .fields
+            .iter()
+            .find(|f| f.key == "frequency")
+            .context("frequency checked")?;
+        assert_eq!(frequency.result, FieldResult::NotApplied);
+        assert_eq!(frequency.read_back, Some(json!(575)));
+        let voltage = outcome
+            .fields
+            .iter()
+            .find(|f| f.key == "coreVoltage")
+            .context("coreVoltage checked")?;
+        assert_eq!(voltage.result, FieldResult::Applied);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_failed_write_is_error() -> Result<()> {
+        let device =
+            FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::PatchStatus(500)).await?;
+        let client = fast_client(&device)?;
+        let outcome = client
+            .write_settings(&SettingsUpdate::pool_user("bc1qnew.nerdqaxe12"))
+            .await;
+        assert_eq!(outcome.status, WriteStatus::Error);
+        assert!(
+            outcome.summary().contains("HTTP 500"),
+            "{}",
+            outcome.summary()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_failed_readback_is_error() -> Result<()> {
+        let device =
+            FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::GoesAwayAfterPatch).await?;
+        let client = fast_client(&device)?;
+        let outcome = client
+            .write_settings(&SettingsUpdate::pool_user("bc1qnew.nerdqaxe12"))
+            .await;
+        assert_eq!(outcome.status, WriteStatus::Error);
+        assert!(
+            outcome
+                .summary()
+                .contains("reading the settings back failed"),
+            "{}",
+            outcome.summary()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_axeos_pools_write_and_readback() -> Result<()> {
+        let device = FakeDevice::start(axeos_v2_15_info(), FakeFirmware::AxeOsPools).await?;
+        let client = fast_client(&device)?;
+        let outcome = client
+            .write_settings(&SettingsUpdate::pool_user("bc1qnew.gamma"))
+            .await;
+
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Updated,
+            "{}",
+            outcome.summary()
+        );
+        let patches = device.patches()?;
+        assert_eq!(patches.len(), 1);
+        assert_eq!(
+            patches[0]["pools"][0]["stratumUser"],
+            json!("bc1qnew.gamma")
+        );
+        assert_eq!(patches[0]["pools"][0]["stratumPassword"], json!("*****"));
+        assert!(patches[0].get("stratumUser").is_none());
+        // AxeOS v2.15.x stores pools without reconnecting, so the note stays
+        assert_eq!(
+            outcome.restart_required_for,
+            vec!["stratumUser".to_string()]
+        );
+        Ok(())
     }
 
     #[tokio::test]
