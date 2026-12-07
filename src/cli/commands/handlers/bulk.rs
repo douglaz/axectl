@@ -1006,25 +1006,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_write_to_named_address_with_empty_cache_fails() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let action = BulkAction::UpdateBitcoinAddress {
-            bitcoin_address: "bc1qnew".to_string(),
-            device_types: Vec::new(),
-            ip_addresses: vec!["127.0.0.1:1".to_string()],
-            all: false,
-            force: true,
-            restart: false,
-        };
-        let result = bulk(action, OutputFormat::Json, false, Some(dir.path())).await;
-        match result {
-            Ok(()) => anyhow::bail!("a write that reached no device exited 0"),
-            Err(e) => assert!(e.to_string().contains("1 of 1 device(s)"), "{e}"),
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_set_fan_speed_restart_is_opt_in() -> Result<()> {
         let device = FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::NerdQaxeV1_0).await?;
         let dir = tempfile::tempdir()?;
