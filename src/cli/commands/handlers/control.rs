@@ -1,7 +1,29 @@
+use super::config_view::print_config;
+use super::write_report::{DeviceWrite, finish};
+use crate::api::{AxeOsClient, Device, SettingsUpdate, SystemInfoResponse};
 use crate::cli::commands::{ControlAction, OutputFormat};
-use anyhow::{Context, Result};
+use crate::output::print_json;
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::time::Duration;
+
+/// Write settings to one device, report the read-back result and fail unless it applied.
+async fn write_one(
+    client: &AxeOsClient,
+    device: &Device,
+    update: &SettingsUpdate,
+    restart: bool,
+    format: OutputFormat,
+    color: bool,
+) -> Result<()> {
+    let outcome = client.write_settings(update).await;
+    let result = DeviceWrite::new(client, &device.name, &device.ip_address, outcome, restart).await;
+    match format {
+        OutputFormat::Json => print_json(&result.to_json(), true)?,
+        OutputFormat::Text => result.print_text(color),
+    }
+    finish(std::slice::from_ref(&result), false, color)
+}
 
 pub async fn control(
     device: String,
@@ -10,9 +32,8 @@ pub async fn control(
     color: bool,
     cache_dir: Option<&Path>,
 ) -> Result<()> {
-    use crate::api::{AxeOsClient, SystemUpdateRequest};
     use crate::cache::{DeviceCache, get_cache_dir};
-    use crate::output::{print_error, print_info, print_json, print_success};
+    use crate::output::{print_error, print_info, print_success};
 
     // Get cache directory, using default if not provided
     let cache_path = get_cache_dir(cache_dir)?;
@@ -39,21 +60,31 @@ pub async fn control(
                 print_info("Use 'axectl list' to see available devices", color);
             }
         }
+        // A settings write that reached no device must not exit as a success.
+        if matches!(
+            action,
+            ControlAction::SetFanSpeed { .. } | ControlAction::UpdateSettings { .. }
+        ) {
+            bail!("No settings were written");
+        }
         return Ok(());
     };
 
     let client = AxeOsClient::with_timeout(&device_info.ip_address, Duration::from_secs(60))?;
 
     let result = match action {
-        ControlAction::SetFanSpeed { speed } => {
-            print_info(
-                &format!(
-                    "Setting fan speed to {speed}% on {name}",
-                    name = device_info.name
-                ),
-                color,
-            );
-            client.set_fan_speed(speed).await
+        ControlAction::SetFanSpeed { speed, restart } => {
+            let update = SettingsUpdate::fan_speed(speed)?;
+            if format == OutputFormat::Text {
+                print_info(
+                    &format!(
+                        "Setting fan speed to {speed}% (manual fan control) on {name}",
+                        name = device_info.name
+                    ),
+                    color,
+                );
+            }
+            return write_one(&client, &device_info, &update, restart, format, color).await;
         }
         ControlAction::Restart => {
             print_info(
@@ -62,20 +93,15 @@ pub async fn control(
             );
             client.restart_system().await
         }
-        ControlAction::UpdateSettings { settings } => {
-            print_info(
-                &format!("Updating settings on {name}", name = device_info.name),
-                color,
-            );
-            match serde_json::from_str::<SystemUpdateRequest>(&settings) {
-                Ok(update_request) => client.update_system(update_request).await,
-                Err(e) => Ok(crate::api::CommandResult {
-                    success: false,
-                    message: format!("Invalid settings JSON: {e}"),
-                    data: None,
-                    timestamp: chrono::Utc::now(),
-                }),
+        ControlAction::UpdateSettings { settings, restart } => {
+            let update = SettingsUpdate::from_json_str(&settings)?;
+            if format == OutputFormat::Text {
+                print_info(
+                    &format!("Updating settings on {name}", name = device_info.name),
+                    color,
+                );
             }
+            return write_one(&client, &device_info, &update, restart, format, color).await;
         }
         ControlAction::WifiScan => {
             print_info(
@@ -149,53 +175,12 @@ pub async fn control(
                     if let Some(data) = &command_result.data {
                         // Check if this is a configuration response
                         if data.get("hostname").is_some() && data.get("pool_url").is_some() {
+                            let config: SystemInfoResponse =
+                                serde_json::from_value(data.clone())
+                                    .context("Failed to read configuration")?;
                             println!("\n📋 Device Configuration:");
                             println!("────────────────────────");
-
-                            // Device Info
-                            println!("📱 Device Info:");
-                            if let Some(hostname) = data.get("hostname") {
-                                println!("  Hostname:    {}", hostname.as_str().unwrap_or("-"));
-                            }
-                            if let Some(fw) = data.get("firmware_version") {
-                                println!("  Firmware:    {}", fw.as_str().unwrap_or("-"));
-                            }
-                            if let Some(model) = data.get("asic_model") {
-                                println!("  ASIC Model:  {}", model.as_str().unwrap_or("-"));
-                            }
-
-                            // Network
-                            println!("\n🌐 Network:");
-                            if let Some(ssid) = data.get("wifi_ssid") {
-                                println!("  WiFi SSID:   {}", ssid.as_str().unwrap_or("-"));
-                            }
-                            if let Some(status) = data.get("wifi_status") {
-                                println!("  WiFi Status: {}", status.as_str().unwrap_or("-"));
-                            }
-
-                            // Pool Configuration
-                            println!("\n⛏️  Mining Pool:");
-                            if let Some(url) = data.get("pool_url") {
-                                println!("  URL:         {}", url.as_str().unwrap_or("-"));
-                            }
-                            if let Some(port) = data.get("pool_port") {
-                                println!("  Port:        {}", port);
-                            }
-                            if let Some(user) = data.get("pool_user") {
-                                println!("  User:        {}", user.as_str().unwrap_or("-"));
-                            }
-
-                            // Hardware Settings
-                            println!("\n⚙️  Hardware Settings:");
-                            if let Some(freq) = data.get("frequency") {
-                                println!("  Frequency:   {} MHz", freq);
-                            }
-                            if let Some(volt) = data.get("voltage") {
-                                println!("  Voltage:     {} mV", volt);
-                            }
-                            if let Some(fan) = data.get("fanspeed") {
-                                println!("  Fan Speed:   {} RPM", fan);
-                            }
+                            print_config(&config, "");
                             println!("────────────────────────");
                         }
                         // WiFi scan results

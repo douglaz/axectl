@@ -194,16 +194,27 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum ControlAction {
-    /// Set fan speed percentage (0-100)
-    SetFanSpeed { speed: u8 },
+    /// Switch to manual fan control at a percentage (0-100), checked by reading it back
+    SetFanSpeed {
+        speed: u8,
+        /// Restart the device after it applies the change
+        #[arg(long)]
+        restart: bool,
+    },
 
     /// Restart the device
     Restart,
 
-    /// Update system settings
+    /// Update system settings, then read them back to check the device applied them
     UpdateSettings {
-        /// JSON string with settings to update
+        /// JSON object using the firmware's setting names, e.g.
+        /// '{"stratumURL": "pool.example.com", "stratumPort": 3333, "stratumUser": "bc1q....worker"}'
+        /// or '{"frequency": 525, "coreVoltage": 1150}'
         settings: String,
+        /// Restart the device after it applies the change (pool, WiFi and hostname
+        /// settings take effect only after a restart on most firmware)
+        #[arg(long)]
+        restart: bool,
     },
 
     /// Scan for WiFi networks
@@ -243,7 +254,7 @@ pub enum BulkAction {
         force: bool,
     },
 
-    /// Set fan speed for selected devices
+    /// Switch selected devices to manual fan control at a percentage, checked by reading it back
     SetFanSpeed {
         /// Fan speed percentage (0-100)
         speed: u8,
@@ -259,11 +270,15 @@ pub enum BulkAction {
         /// Skip confirmation prompt
         #[arg(long)]
         force: bool,
+        /// Restart the devices that applied the change
+        #[arg(long)]
+        restart: bool,
     },
 
-    /// Update settings for selected devices
+    /// Update settings for selected devices, then read them back to check each device applied them
     UpdateSettings {
-        /// JSON string with settings to update
+        /// JSON object using the firmware's setting names, e.g.
+        /// '{"stratumURL": "pool.example.com", "stratumPort": 3333}' or '{"frequency": 525}'
         settings: String,
         /// Filter by device type (can be specified multiple times)
         #[arg(long = "device-type", value_name = "TYPE")]
@@ -277,6 +292,10 @@ pub enum BulkAction {
         /// Skip confirmation prompt
         #[arg(long)]
         force: bool,
+        /// Restart the devices that applied the change (pool, WiFi and hostname settings
+        /// take effect only after a restart on most firmware)
+        #[arg(long)]
+        restart: bool,
     },
 
     /// Scan WiFi on selected devices
@@ -363,6 +382,10 @@ pub enum BulkAction {
         /// Skip confirmation prompt
         #[arg(long)]
         force: bool,
+        /// Restart the devices that applied the change (on most firmware the pool user
+        /// takes effect only after a restart)
+        #[arg(long)]
+        restart: bool,
     },
 }
 

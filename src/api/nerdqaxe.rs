@@ -25,8 +25,10 @@ pub struct NerdQaxeInfoResponse {
     pub pool_port: u16,
     #[serde(rename = "stratumUser")]
     pub pool_user: String,
+    #[serde(deserialize_with = "super::models::de_u32_lenient")]
     pub frequency: u32,
     pub voltage: f64,
+    #[serde(deserialize_with = "super::models::de_u32_lenient")]
     pub fanspeed: u32,
     pub temp: f64,
     pub power: f64,
@@ -38,10 +40,41 @@ pub struct NerdQaxeInfoResponse {
     pub shares_accepted: u64,
     #[serde(rename = "sharesRejected")]
     pub shares_rejected: u64,
-    #[serde(rename = "bestDiff")]
+    #[serde(
+        rename = "bestDiff",
+        default,
+        deserialize_with = "super::models::de_opt_string_lenient"
+    )]
     pub best_difficulty: Option<String>,
+    /// NerdQAxe++ v1.1 reports pool state here (`pools[].connected`).
+    #[serde(default)]
+    pub stratum: Option<serde_json::Value>,
     #[serde(rename = "runningPartition")]
     pub running_partition: Option<String>,
+    #[serde(rename = "fanrpm", default)]
+    pub fan_rpm: Option<u32>,
+    #[serde(rename = "coreVoltage", default)]
+    pub core_voltage: Option<f64>,
+    #[serde(rename = "coreVoltageActual", default)]
+    pub core_voltage_actual: Option<f64>,
+    #[serde(
+        rename = "isStratumConnected",
+        default,
+        deserialize_with = "super::models::de_opt_flag"
+    )]
+    pub stratum_connected: Option<bool>,
+    #[serde(
+        rename = "isUsingFallbackStratum",
+        default,
+        deserialize_with = "super::models::de_opt_flag"
+    )]
+    pub using_fallback: Option<bool>,
+    #[serde(rename = "fallbackStratumURL", default)]
+    pub fallback_pool_url: Option<String>,
+    #[serde(rename = "fallbackStratumPort", default)]
+    pub fallback_pool_port: Option<u16>,
+    #[serde(rename = "fallbackStratumUser", default)]
+    pub fallback_pool_user: Option<String>,
 }
 
 impl NerdQaxeInfoResponse {
@@ -65,6 +98,26 @@ impl NerdQaxeInfoResponse {
             temp: self.temp,
             power: self.power,
             running_time: self.uptime_seconds,
+            input_voltage_mv: Some(self.voltage),
+            fan_percent: Some(f64::from(self.fanspeed)),
+            fan_rpm: self.fan_rpm,
+            core_voltage_mv: self.core_voltage,
+            core_voltage_actual_mv: self.core_voltage_actual,
+            pool_connected: super::models::pool_connected_from(
+                self.stratum_connected,
+                self.stratum.as_ref(),
+                None,
+            ),
+            using_fallback_pool: self.using_fallback,
+            fallback_pool_url: self.fallback_pool_url.clone(),
+            fallback_pool_port: self.fallback_pool_port,
+            fallback_pool_user: self.fallback_pool_user.clone(),
+            shares_accepted: Some(self.shares_accepted),
+            shares_rejected: Some(self.shares_rejected),
+            reject_percent: super::models::reject_percent(
+                self.shares_accepted,
+                self.shares_rejected,
+            ),
         }
     }
 

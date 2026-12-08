@@ -17,6 +17,7 @@ use tracing::info;
 
 use crate::api::client::AxeOsClient;
 use crate::api::models::DeviceFilter;
+use crate::api::settings::SettingsUpdate;
 use crate::cache::{DeviceCache, get_cache_dir};
 
 /// Configuration for the MCP server
@@ -82,7 +83,9 @@ pub struct RestartDeviceRequest {
 pub struct UpdateSettingsRequest {
     #[schemars(description = "Device name or IP address")]
     pub device: String,
-    #[schemars(description = "Settings to update as JSON object")]
+    #[schemars(
+        description = "Settings as a JSON object using the firmware's setting names, e.g. stratumURL, stratumPort, stratumUser, frequency, coreVoltage"
+    )]
     pub settings: serde_json::Value,
 }
 
@@ -344,9 +347,14 @@ impl AxectlMcpServer {
         };
 
         match client.set_fan_speed(speed).await {
-            Ok(result) => CallToolResult::success(vec![Content::text(
-                serde_json::to_string_pretty(&result).unwrap_or_else(|e| e.to_string()),
-            )]),
+            Ok(result) => {
+                let text = serde_json::to_string_pretty(&result).unwrap_or_else(|e| e.to_string());
+                if result.success {
+                    CallToolResult::success(vec![Content::text(text)])
+                } else {
+                    CallToolResult::error(vec![Content::text(text)])
+                }
+            }
             Err(e) => {
                 CallToolResult::error(vec![Content::text(format!("Failed to set fan speed: {e}"))])
             }
@@ -401,24 +409,22 @@ impl AxectlMcpServer {
             }
         };
 
-        // Parse settings into SystemUpdateRequest
-        let update_request: crate::api::models::SystemUpdateRequest =
-            match serde_json::from_value(settings) {
-                Ok(req) => req,
-                Err(e) => {
-                    return CallToolResult::error(vec![Content::text(format!(
-                        "Invalid settings format: {e}"
-                    ))]);
-                }
-            };
+        let update = match SettingsUpdate::from_value(&settings) {
+            Ok(update) => update,
+            Err(e) => {
+                return CallToolResult::error(vec![Content::text(format!(
+                    "Invalid settings: {e}"
+                ))]);
+            }
+        };
 
-        match client.update_system(update_request).await {
-            Ok(result) => CallToolResult::success(vec![Content::text(
-                serde_json::to_string_pretty(&result).unwrap_or_else(|e| e.to_string()),
-            )]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
-                "Failed to update settings: {e}"
-            ))]),
+        // The write is checked by reading the settings back; only "updated" is a success.
+        let result = client.write_settings(&update).await.to_command_result();
+        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|e| e.to_string());
+        if result.success {
+            CallToolResult::success(vec![Content::text(text)])
+        } else {
+            CallToolResult::error(vec![Content::text(text)])
         }
     }
 
@@ -586,11 +592,13 @@ impl AxectlMcpServer {
             };
 
             match client.set_fan_speed(speed).await {
-                Ok(_) => {
+                Ok(result) => {
                     results.push(serde_json::json!({
                         "device": device.name,
-                        "success": true,
+                        "success": result.success,
                         "fan_speed": speed,
+                        "message": result.message,
+                        "result": result.data,
                     }));
                 }
                 Err(e) => {
@@ -668,33 +676,29 @@ impl AxectlMcpServer {
             };
 
             // Get device's hostname
-            match client.get_system_info().await {
-                Ok(system_info) => {
-                    // Construct pool_user with bitcoin_address.hostname format
-                    let pool_user = format!("{}.{}", bitcoin_address, system_info.hostname);
-
-                    // Create update request with only pool_user field
-                    let update_request = crate::api::models::SystemUpdateRequest {
-                        pool_user: Some(pool_user.clone()),
-                        ..Default::default()
+            match client.get_info_json_retrying().await {
+                Ok(current) => {
+                    let Some(hostname) = current.get("hostname").and_then(|h| h.as_str()) else {
+                        results.push(serde_json::json!({
+                            "device": device.name,
+                            "success": false,
+                            "error": "Device did not report its hostname",
+                        }));
+                        continue;
                     };
-
-                    match client.update_system(update_request).await {
-                        Ok(_) => {
-                            results.push(serde_json::json!({
-                                "device": device.name,
-                                "success": true,
-                                "pool_user": pool_user,
-                            }));
-                        }
-                        Err(e) => {
-                            results.push(serde_json::json!({
-                                "device": device.name,
-                                "success": false,
-                                "error": e.to_string(),
-                            }));
-                        }
-                    }
+                    // Construct pool_user with bitcoin_address.hostname format
+                    let pool_user = format!("{bitcoin_address}.{hostname}");
+                    let update = SettingsUpdate::pool_user(&pool_user);
+                    let outcome = client.write_settings_with_current(&current, &update).await;
+                    results.push(serde_json::json!({
+                        "device": device.name,
+                        "success": outcome.is_updated(),
+                        "status": outcome.status,
+                        "pool_user": pool_user,
+                        "fields": outcome.fields,
+                        "restart_required_for": outcome.restart_required_for,
+                        "error": outcome.error,
+                    }));
                 }
                 Err(e) => {
                     results.push(serde_json::json!({
@@ -860,7 +864,7 @@ impl ServerHandler for AxectlMcpServer {
                         },
                         "settings": {
                             "type": "object",
-                            "description": "Settings to update as JSON object"
+                            "description": "Settings as a JSON object using the firmware's setting names, e.g. stratumURL, stratumPort, stratumUser, frequency, coreVoltage"
                         }
                     },
                     "required": ["device", "settings"]

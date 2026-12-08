@@ -1,0 +1,1351 @@
+//! Settings writes for `PATCH /api/system`.
+//!
+//! The key names below come from the firmware PATCH handlers, not from guesses:
+//! - AxeOS (ESP-Miner) `main/http_server/http_server.c` `PATCH_update_settings` and the
+//!   `rest_name` table in `main/nvs_config.c`. Releases up to v2.14 take flat
+//!   `stratumURL`/`stratumUser`/... keys; v2.15 and later take a `pools` array instead.
+//!   The manual fan key is `fanspeed` up to v2.10 and `manualFanSpeed` from v2.11.
+//! - NerdQAxe++ (ESP-Miner-NerdQAxePlus) `main/http_server/handler_system.cpp`
+//!   `PATCH_update_settings` (and `StratumManager::saveSettings` on newer releases).
+//!   v1.0.x takes `fanspeed` for the manual fan speed; v1.1 takes `manualFanSpeed`.
+//!
+//! Both firmwares ignore keys they do not know and still answer HTTP 200, so every write
+//! is followed by a read of `/api/system/info` and a per-field comparison.
+
+use anyhow::{Result, bail, ensure};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use super::models::CommandResult;
+
+/// A JSON object of firmware setting names to values.
+pub type SettingsMap = Map<String, Value>;
+
+/// Every key read by a supported firmware's PATCH handler.
+const KNOWN_KEYS: &[&str] = &[
+    // Both firmwares
+    "ssid",
+    "wifiPass",
+    "hostname",
+    "stratumURL",
+    "stratumPort",
+    "stratumUser",
+    "stratumPassword",
+    "fallbackStratumURL",
+    "fallbackStratumPort",
+    "fallbackStratumUser",
+    "fallbackStratumPassword",
+    "stratumProtocol",
+    "fallbackStratumProtocol",
+    "stratumTLS",
+    "fallbackStratumTLS",
+    "frequency",
+    "coreVoltage",
+    "autofanspeed",
+    "fanspeed",
+    "manualFanSpeed",
+    "invertscreen",
+    // AxeOS
+    "otaButtonRequired",
+    "useNTP",
+    "pools",
+    "primaryPoolIndex",
+    "secondaryPoolIndex",
+    "useFallbackStratum",
+    "stratumSuggestedDifficulty",
+    "stratumExtranonceSubscribe",
+    "stratumCert",
+    "stratumDecodeCoinbase",
+    "stratumV2ChannelType",
+    "stratumV2AuthorityPubkey",
+    "fallbackStratumV2ChannelType",
+    "fallbackStratumV2AuthorityPubkey",
+    // AxeOS v2.15+ pool entry fields, accepted flat and sent inside `pools`
+    "stratumShareWarning",
+    "stratumV2RequireAuth",
+    "fallbackStratumShareWarning",
+    "fallbackStratumV2RequireAuth",
+    "fallbackStratumSuggestedDifficulty",
+    "fallbackStratumExtranonceSubscribe",
+    "fallbackStratumCert",
+    "fallbackStratumDecodeCoinbase",
+    "overclockEnabled",
+    "display",
+    "rotation",
+    "displayOffset",
+    "displayTimeout",
+    "minFanSpeed",
+    "temptarget",
+    "overheat_mode",
+    "useCustomWWW",
+    "statsFrequency",
+    // NerdQAxe++
+    "jobInterval",
+    "stratumDifficulty",
+    "flipscreen",
+    "overheat_temp",
+    "invertfanpolarity",
+    "autofanpolarity",
+    "autoscreenoff",
+    "stratum_keep",
+    "pidTargetTemp",
+    "pidP",
+    "pidI",
+    "pidD",
+    "vrFrequency",
+    "fans",
+    "poolMode",
+    "poolBalance",
+    "stratumEnonceSubscribe",
+    "fallbackStratumEnonceSubscribe",
+    "sv2AuthorityPubkey",
+    "fallbackSv2AuthorityPubkey",
+    "sv2ChannelType",
+    "fallbackSv2ChannelType",
+];
+
+/// Names that no firmware reads (older axectl names and common guesses), with the
+/// firmware key to use instead. These are refused rather than mapped: a guess such as
+/// `password` could mean the WiFi or the pool password.
+const ALIASES: &[(&str, &str)] = &[
+    ("pool_url", "stratumURL"),
+    ("poolurl", "stratumURL"),
+    ("poolURL", "stratumURL"),
+    ("pool_port", "stratumPort"),
+    ("poolport", "stratumPort"),
+    ("poolPort", "stratumPort"),
+    ("pool_user", "stratumUser"),
+    ("pooluser", "stratumUser"),
+    ("poolUser", "stratumUser"),
+    ("pool_password", "stratumPassword"),
+    ("poolpassword", "stratumPassword"),
+    ("pool_pass", "stratumPassword"),
+    ("password", "stratumPassword (pool) or wifiPass (WiFi)"),
+    ("fallback_pool_url", "fallbackStratumURL"),
+    ("fallback_pool_port", "fallbackStratumPort"),
+    ("fallback_pool_user", "fallbackStratumUser"),
+    ("fallback_pool_password", "fallbackStratumPassword"),
+    ("frequencyvalue", "frequency"),
+    ("frequency_value", "frequency"),
+    ("voltagevalue", "coreVoltage"),
+    ("voltage_value", "coreVoltage"),
+    ("voltage", "coreVoltage"),
+    ("core_voltage", "coreVoltage"),
+    ("corevoltage", "coreVoltage"),
+    ("fan_speed", "fanspeed"),
+    ("fanSpeed", "fanspeed"),
+    ("auto_fan_speed", "autofanspeed"),
+    ("wifi_ssid", "ssid"),
+    ("wifiSSID", "ssid"),
+    ("wifi_password", "wifiPass"),
+    ("wifi_pass", "wifiPass"),
+    ("wifipass", "wifiPass"),
+];
+
+/// Keys whose value must be a JSON string.
+const STRING_KEYS: &[&str] = &[
+    "ssid",
+    "wifiPass",
+    "hostname",
+    "stratumURL",
+    "stratumUser",
+    "stratumPassword",
+    "fallbackStratumURL",
+    "fallbackStratumUser",
+    "fallbackStratumPassword",
+];
+
+/// Keys whose value must be a whole number, with the largest value the firmware stores.
+const INTEGER_KEYS: &[(&str, u64)] = &[
+    ("stratumPort", 65535),
+    ("fallbackStratumPort", 65535),
+    ("coreVoltage", 65535),
+    ("fanspeed", 100),
+    ("manualFanSpeed", 100),
+];
+
+/// Write-only keys: never shown in output and never present in `/api/system/info`.
+const SECRET_KEYS: &[&str] = &["wifiPass", "stratumPassword", "fallbackStratumPassword"];
+
+/// Fields of one AxeOS (v2.15+) `pools` entry (`validate_pool_json` / `update_pool_nvs`).
+const POOL_FIELDS: &[&str] = &[
+    "stratumProtocol",
+    "stratumURL",
+    "stratumPort",
+    "stratumUser",
+    "stratumPassword",
+    "stratumSuggestedDifficulty",
+    "stratumExtranonceSubscribe",
+    "stratumTLS",
+    "stratumCert",
+    "stratumDecodeCoinbase",
+    "stratumShareWarning",
+    "stratumV2ChannelType",
+    "stratumV2AuthorityPubkey",
+    "stratumV2RequireAuth",
+];
+
+/// Both spellings of the manual fan speed; translated to the device's own key.
+const FAN_KEYS: &[&str] = &["fanspeed", "manualFanSpeed"];
+
+/// Fields of one NerdQAxe++ v1.1 `fans` entry, and of its `pid` object (`PATCH_update_settings`).
+const FAN_ENTRY_FIELDS: &[&str] = &["mode", "manualSpeed", "overheatTemp", "pid"];
+const FAN_PID_FIELDS: &[&str] = &["targetTemp", "p", "i", "d"];
+
+/// AxeOS answers `*****` for a stored pool password and keeps the old one when it is sent back.
+const KEEP_PASSWORD: &str = "*****";
+
+/// Shown in place of a secret value.
+const HIDDEN: &str = "(hidden)";
+
+/// How a device expects settings, detected from its `/api/system/info` answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dialect {
+    /// AxeOS v2.15+: pool settings go in a `pools` array and apply without a restart.
+    pub pools_array: bool,
+    /// Key that sets the manual fan speed: `manualFanSpeed` or the older `fanspeed`.
+    pub manual_fan_key: &'static str,
+}
+
+impl Dialect {
+    pub fn detect(info: &Value) -> Self {
+        Self {
+            pools_array: info.get("pools").is_some_and(Value::is_array),
+            manual_fan_key: if info.get("manualFanSpeed").is_some() {
+                "manualFanSpeed"
+            } else {
+                "fanspeed"
+            },
+        }
+    }
+}
+
+/// A validated set of settings, keyed by firmware setting names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsUpdate {
+    values: SettingsMap,
+}
+
+impl SettingsUpdate {
+    /// Parse a JSON object string such as `{"stratumUser": "bc1q....worker"}`.
+    pub fn from_json_str(settings: &str) -> Result<Self> {
+        let value: Value = serde_json::from_str(settings)
+            .map_err(|e| anyhow::anyhow!("Invalid settings JSON: {e}"))?;
+        Self::from_value(&value)
+    }
+
+    /// Validate a JSON object of settings. Old axectl names and unknown keys are refused.
+    pub fn from_value(value: &Value) -> Result<Self> {
+        let Some(object) = value.as_object() else {
+            bail!(
+                "Settings must be a JSON object, for example {{\"stratumURL\": \"pool.example.com\", \"stratumPort\": 3333}}"
+            );
+        };
+        ensure!(!object.is_empty(), "No settings given");
+
+        let mut problems = Vec::new();
+        for (key, val) in object {
+            if let Some((_, replacement)) = ALIASES.iter().find(|(alias, _)| alias == key) {
+                problems.push(format!(
+                    "'{key}' is not a firmware setting name; use {replacement}"
+                ));
+                continue;
+            }
+            if !KNOWN_KEYS.contains(&key.as_str()) {
+                problems.push(format!(
+                    "'{key}' is not a setting any supported firmware reads"
+                ));
+                continue;
+            }
+            if let Some(problem) = check_value_type(key, val) {
+                problems.push(problem);
+            }
+        }
+        if object.contains_key("pools") && object.keys().any(|k| pool_target(k).is_some()) {
+            problems.push(
+                "give either a 'pools' array or the flat stratum*/fallbackStratum* keys, not both"
+                    .to_string(),
+            );
+        }
+        let fan_keys = object
+            .keys()
+            .filter(|k| FAN_KEYS.contains(&k.as_str()))
+            .count();
+        if fan_keys > 1 {
+            problems.push("give the manual fan speed once ('fanspeed' or 'manualFanSpeed')".into());
+        }
+        if !problems.is_empty() {
+            bail!(
+                "Refusing settings, nothing was sent:\n  - {list}\nSetting names are the firmware's own, for example stratumURL, stratumPort, stratumUser, stratumPassword, fallbackStratumURL, ssid, wifiPass, hostname, frequency, coreVoltage, fanspeed, autofanspeed.",
+                list = problems.join("\n  - ")
+            );
+        }
+
+        let mut values = object.clone();
+        // NerdQAxe++ reads autofanspeed as a number (0 manual, 1 auto, 2 PID); AxeOS takes
+        // a bool or 0/1. Send a number so both accept it.
+        if let Some(auto) = values.get_mut("autofanspeed")
+            && let Some(flag) = auto.as_bool()
+        {
+            *auto = json!(u8::from(flag));
+        }
+        Ok(Self { values })
+    }
+
+    /// Set the primary pool user (worker name).
+    pub fn pool_user(user: &str) -> Self {
+        let mut values = SettingsMap::new();
+        values.insert("stratumUser".to_string(), json!(user));
+        Self { values }
+    }
+
+    /// Switch to manual fan control at a fixed percentage.
+    pub fn fan_speed(percent: u8) -> Result<Self> {
+        ensure!(
+            percent <= 100,
+            "Fan speed must be between 0 and 100 percent"
+        );
+        let mut values = SettingsMap::new();
+        values.insert("autofanspeed".to_string(), json!(0));
+        values.insert("fanspeed".to_string(), json!(percent));
+        Ok(Self { values })
+    }
+
+    pub fn values(&self) -> &SettingsMap {
+        &self.values
+    }
+
+    /// The settings with secrets replaced, safe to print.
+    pub fn redacted(&self) -> Value {
+        Value::Object(
+            self.values
+                .iter()
+                .map(|(k, v)| (k.clone(), redact(k, v)))
+                .collect(),
+        )
+    }
+
+    /// Keys written that the firmware only applies at boot.
+    pub fn boot_only_keys(&self) -> Vec<String> {
+        self.values
+            .keys()
+            .filter(|k| applies_at_boot(k))
+            .cloned()
+            .collect()
+    }
+
+    /// Build the PATCH body for one device, from its current `/api/system/info` answer.
+    pub fn patch_body(&self, info: &Value) -> Value {
+        let dialect = Dialect::detect(info);
+        let mut body = SettingsMap::new();
+        let mut primary = SettingsMap::new();
+        let mut secondary = SettingsMap::new();
+
+        for (key, value) in &self.values {
+            if FAN_KEYS.contains(&key.as_str()) {
+                body.insert(dialect.manual_fan_key.to_string(), value.clone());
+            } else if dialect.pools_array
+                && let Some((target, field)) = pool_target(key)
+            {
+                match target {
+                    PoolTarget::Primary => primary.insert(field, value.clone()),
+                    PoolTarget::Fallback => secondary.insert(field, value.clone()),
+                };
+            } else {
+                body.insert(key.clone(), value.clone());
+            }
+        }
+
+        let mut pools = Vec::new();
+        for (overrides, index_key, default_index) in [
+            (primary, "primaryPoolIndex", 0),
+            (secondary, "secondaryPoolIndex", 1),
+        ] {
+            if overrides.is_empty() {
+                continue;
+            }
+            let index = info
+                .get(index_key)
+                .and_then(Value::as_u64)
+                .unwrap_or(default_index);
+            pools.push(pool_entry(info, index, overrides));
+        }
+        if !pools.is_empty() {
+            body.insert("pools".to_string(), Value::Array(pools));
+        }
+        Value::Object(body)
+    }
+
+    /// Compare what was written with what the device now reports.
+    pub fn check(&self, info: &Value) -> Vec<FieldCheck> {
+        self.values
+            .iter()
+            .map(|(key, sent)| check_field(key, sent, info))
+            .collect()
+    }
+
+    /// Like `check`, and note fields that already had the written value before the write,
+    /// since their read-back cannot show that the device took the write.
+    pub fn check_against(&self, before: &Value, after: &Value) -> Vec<FieldCheck> {
+        let mut checks = self.check(after);
+        for check in &mut checks {
+            check.changed = reported_value(&check.key, before) != reported_value(&check.key, after);
+            if check.result != FieldResult::Applied || check.note.is_some() {
+                continue;
+            }
+            let Some(sent) = self.values.get(&check.key) else {
+                continue;
+            };
+            let unchanged = reported_value(&check.key, before)
+                .is_some_and(|old| values_match(&check.key, sent, old));
+            if unchanged {
+                check.note = Some("it already had this value".to_string());
+            }
+        }
+        checks
+    }
+}
+
+/// "X takes effect" / "X, Y take effect" after a restart.
+pub fn restart_note(keys: &[String], device: &str) -> String {
+    let verb = if keys.len() == 1 { "takes" } else { "take" };
+    format!(
+        "{keys} {verb} effect after {device} restarts",
+        keys = keys.join(", ")
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PoolTarget {
+    Primary,
+    Fallback,
+}
+
+/// Map a flat stratum key to the AxeOS `pools` entry and field it belongs to.
+fn pool_target(key: &str) -> Option<(PoolTarget, String)> {
+    if POOL_FIELDS.contains(&key) {
+        return Some((PoolTarget::Primary, key.to_string()));
+    }
+    let rest = key.strip_prefix("fallbackStratum")?;
+    let field = format!("stratum{rest}");
+    POOL_FIELDS
+        .contains(&field.as_str())
+        .then_some((PoolTarget::Fallback, field))
+}
+
+/// Start from the device's current entry for this pool slot so fields not being changed keep
+/// their value. AxeOS lists only configured slots, so a slot it does not list starts empty.
+fn pool_entry(info: &Value, index: u64, overrides: SettingsMap) -> Value {
+    let current = info
+        .get("pools")
+        .and_then(Value::as_array)
+        .and_then(|pools| {
+            pools
+                .iter()
+                .find(|p| p.get("id").and_then(Value::as_u64) == Some(index))
+        });
+    let mut entry = current
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    entry.insert("id".to_string(), json!(index));
+    entry
+        .entry("stratumPassword".to_string())
+        .or_insert_with(|| json!(KEEP_PASSWORD));
+    entry.extend(overrides);
+    Value::Object(entry)
+}
+
+/// Problems with the keys of each object in a `pools` or `fans` array.
+fn check_entries(key: &str, value: &Value) -> Option<String> {
+    let Some(entries) = value.as_array() else {
+        return Some(format!("'{key}' must be an array of objects"));
+    };
+    let mut problems = Vec::new();
+    for (position, entry) in entries.iter().enumerate() {
+        let Some(fields) = entry.as_object() else {
+            problems.push(format!("'{key}' entry {position} must be an object"));
+            continue;
+        };
+        for (field, field_value) in fields {
+            let known = match key {
+                "pools" => field == "id" || POOL_FIELDS.contains(&field.as_str()),
+                _ => FAN_ENTRY_FIELDS.contains(&field.as_str()),
+            };
+            if !known {
+                problems.push(format!(
+                    "'{field}' in '{key}' entry {position} is not a field the firmware reads"
+                ));
+            } else if key == "fans" && field == "pid" {
+                match field_value.as_object() {
+                    Some(pid) => problems.extend(
+                        pid.keys()
+                            .filter(|k| !FAN_PID_FIELDS.contains(&k.as_str()))
+                            .map(|k| format!("'{k}' in '{key}' entry {position} pid is not a field the firmware reads")),
+                    ),
+                    None => problems.push(format!("'pid' in '{key}' entry {position} must be an object")),
+                }
+            }
+        }
+        if key == "pools" && fields.get("id").and_then(Value::as_u64).is_none() {
+            problems.push(format!("'pools' entry {position} needs a numeric 'id'"));
+        }
+    }
+    (!problems.is_empty()).then(|| problems.join("; "))
+}
+
+fn check_value_type(key: &str, value: &Value) -> Option<String> {
+    if STRING_KEYS.contains(&key) && !value.is_string() {
+        return Some(format!("'{key}' must be a string"));
+    }
+    if let Some((_, max)) = INTEGER_KEYS.iter().find(|(k, _)| *k == key) {
+        let ok = value.as_u64().is_some_and(|v| v <= *max);
+        if !ok {
+            return Some(format!("'{key}' must be a whole number from 0 to {max}"));
+        }
+    }
+    if key == "frequency" && !value.as_f64().is_some_and(|f| f > 0.0) {
+        return Some("'frequency' must be a number of MHz above 0".to_string());
+    }
+    if key == "autofanspeed" && !(value.is_boolean() || value.as_u64().is_some_and(|v| v <= 2)) {
+        return Some("'autofanspeed' must be true/false or 0, 1 or 2".to_string());
+    }
+    if matches!(key, "pools" | "fans") {
+        return check_entries(key, value);
+    }
+    None
+}
+
+fn is_pool_key(key: &str) -> bool {
+    key.starts_with("stratum")
+        || key.starts_with("fallbackStratum")
+        || key.starts_with("sv2")
+        || key.starts_with("fallbackSv2")
+        || matches!(
+            key,
+            "pools"
+                | "poolMode"
+                | "poolBalance"
+                | "useFallbackStratum"
+                | "primaryPoolIndex"
+                | "secondaryPoolIndex"
+        )
+}
+
+/// Settings the firmware may read only at boot, reported as needing a restart on every
+/// firmware: NerdQAxe++ v1.0.x loads pool settings in `System::initSystem`, AxeOS up to
+/// v2.15.4 stores pools without reconnecting, and WiFi settings are used when the network
+/// starts. Newer firmware that applies some of these at once still gets the note.
+fn applies_at_boot(key: &str) -> bool {
+    matches!(key, "ssid" | "wifiPass" | "hostname") || is_pool_key(key)
+}
+
+/// Replace secret values, including inside `pools` entries.
+fn redact(key: &str, value: &Value) -> Value {
+    if SECRET_KEYS.contains(&key) {
+        return json!(HIDDEN);
+    }
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), redact(k, v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(|v| redact(key, v)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Key in `/api/system/info` that reports a written setting.
+fn readback_key<'a>(key: &'a str, info: &Value) -> &'a str {
+    if FAN_KEYS.contains(&key) {
+        // Firmware that has no manualFanSpeed field reports the fan percentage in use,
+        // which matches the manual setting once manual control is on.
+        if info.get("manualFanSpeed").is_some() {
+            "manualFanSpeed"
+        } else {
+            "fanspeed"
+        }
+    } else {
+        key
+    }
+}
+
+fn as_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        _ => None,
+    }
+}
+
+fn is_json_integer(value: &Value) -> bool {
+    value.is_boolean() || value.as_i64().is_some() || value.as_u64().is_some()
+}
+
+fn values_match(key: &str, sent: &Value, actual: &Value) -> bool {
+    if sent.is_array() || sent.is_object() {
+        return structured_match(sent, actual);
+    }
+    if let (Some(a), Some(b)) = (as_number(sent), as_number(actual)) {
+        // Integer settings must match exactly (NerdQAxe++ ignores 600.00001 and keeps 600).
+        // Two floats get a small relative tolerance for values AxeOS stores as 32-bit floats.
+        if is_json_integer(sent) || is_json_integer(actual) {
+            return a == b;
+        }
+        return (a - b).abs() <= 1e-7 * a.abs().max(b.abs()).max(1.0);
+    }
+    match (sent.as_str(), actual.as_str()) {
+        (Some(sent), Some(actual)) if key == "hostname" => {
+            // AxeOS drops a trailing ".local" when it stores the hostname.
+            let cut = sent.len().saturating_sub(6);
+            let trimmed = match (sent.get(..cut), sent.get(cut..)) {
+                (Some(head), Some(tail)) if cut > 0 && tail.eq_ignore_ascii_case(".local") => head,
+                _ => sent,
+            };
+            trimmed == actual
+        }
+        (Some(sent), Some(actual)) => sent == actual,
+        _ => false,
+    }
+}
+
+/// Every field sent is reported with the same value. Array entries with an `id` are matched
+/// by id (AxeOS `pools`), others by position. Secret fields are skipped. A structured value
+/// never matches a reported value of another JSON type.
+fn structured_match(sent: &Value, actual: &Value) -> bool {
+    match (sent, actual) {
+        (Value::Object(sent_fields), Value::Object(actual_fields)) => {
+            sent_fields.iter().all(|(field, value)| {
+                SECRET_KEYS.contains(&field.as_str())
+                    || actual_fields
+                        .get(field)
+                        .is_some_and(|reported| values_match(field, value, reported))
+            })
+        }
+        (Value::Array(sent_items), Value::Array(actual_items)) => {
+            sent_items.iter().enumerate().all(|(position, item)| {
+                let reported = match item.get("id") {
+                    Some(id) => actual_items.iter().find(|a| a.get("id") == Some(id)),
+                    None => actual_items.get(position),
+                };
+                reported.is_some_and(|reported| values_match("", item, reported))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The value the device reports for a written key. On AxeOS v2.15+ pool fields are read from
+/// the `pools` entry they were written to, since some exist only there. NerdQAxe++ v1.1
+/// reports `poolMode` and `poolBalance` inside its `stratum` object.
+fn reported_value<'a>(key: &str, info: &'a Value) -> Option<&'a Value> {
+    if let Some(pools) = info.get("pools").and_then(Value::as_array)
+        && let Some((target, field)) = pool_target(key)
+    {
+        let (index_key, default_index) = match target {
+            PoolTarget::Primary => ("primaryPoolIndex", 0),
+            PoolTarget::Fallback => ("secondaryPoolIndex", 1),
+        };
+        let index = info
+            .get(index_key)
+            .and_then(Value::as_u64)
+            .unwrap_or(default_index);
+        return pools
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_u64) == Some(index))
+            .and_then(|entry| entry.get(&field));
+    }
+    info.get(readback_key(key, info)).or_else(|| {
+        info.get("stratum")
+            .filter(|_| matches!(key, "poolMode" | "poolBalance"))
+            .and_then(|stratum| stratum.get(key))
+    })
+}
+
+fn check_field(key: &str, sent: &Value, info: &Value) -> FieldCheck {
+    let shown = redact(key, sent);
+    let unchecked = |result: FieldResult, note: &str| FieldCheck {
+        key: key.to_string(),
+        sent: shown.clone(),
+        read_back: None,
+        result,
+        note: Some(note.to_string()),
+        changed: false,
+    };
+    if SECRET_KEYS.contains(&key) {
+        return unchecked(
+            FieldResult::NotReadable,
+            "write-only; the device does not report it",
+        );
+    }
+    let Some(actual) = reported_value(key, info) else {
+        // AxeOS v2.11+ (the release that added these keys and manualFanSpeed) stores them
+        // without reporting them (system_api_json.c).
+        let axeos_with_keys =
+            info.get("deviceModel").is_none() && info.get("manualFanSpeed").is_some();
+        if axeos_with_keys && matches!(key, "displayOffset" | "useFallbackStratum") {
+            return unchecked(FieldResult::NotReadable, "the device does not report it");
+        }
+        // Otherwise both firmwares report every setting they store except passwords, so a
+        // setting missing from the answer is one this firmware does not have.
+        return unchecked(
+            FieldResult::NotApplied,
+            "this firmware does not report the setting, so it does not support it",
+        );
+    };
+    let applied = values_match(key, sent, actual);
+    let note = if !applied
+        && FAN_KEYS.contains(&key)
+        && info
+            .get("autofanspeed")
+            .and_then(as_number)
+            .is_some_and(|mode| mode != 0.0)
+    {
+        Some("automatic fan control is on; set autofanspeed to 0 for a fixed speed".to_string())
+    } else {
+        None
+    };
+    FieldCheck {
+        key: key.to_string(),
+        sent: shown,
+        read_back: Some(redact(key, actual)),
+        result: if applied {
+            FieldResult::Applied
+        } else {
+            FieldResult::NotApplied
+        },
+        note,
+        changed: false,
+    }
+}
+
+/// Per-device result of a settings write.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteStatus {
+    /// The device reports every readable written value.
+    Updated,
+    /// The device answered but at least one written value is not what it reports.
+    NotApplied,
+    /// The write or the read-back failed.
+    Error,
+}
+
+impl WriteStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            WriteStatus::Updated => "updated",
+            WriteStatus::NotApplied => "not applied (device ignored it)",
+            WriteStatus::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldResult {
+    Applied,
+    NotApplied,
+    NotReadable,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FieldCheck {
+    pub key: String,
+    pub sent: Value,
+    pub read_back: Option<Value>,
+    pub result: FieldResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The device reports a different value than before the write (set by `check_against`).
+    #[serde(skip)]
+    pub changed: bool,
+}
+
+impl FieldCheck {
+    /// One line describing this field, for text output.
+    pub fn describe(&self) -> String {
+        let sent = display_value(&self.sent);
+        let read_back = self
+            .read_back
+            .as_ref()
+            .map(display_value)
+            .unwrap_or_else(|| "-".to_string());
+        let note = self
+            .note
+            .as_ref()
+            .map(|note| format!("; {note}"))
+            .unwrap_or_default();
+        match self.result {
+            FieldResult::Applied => {
+                format!("{key}: {read_back} (read back{note})", key = self.key)
+            }
+            FieldResult::NotApplied => format!(
+                "{key}: sent {sent}, device reports {read_back}{note}",
+                key = self.key
+            ),
+            FieldResult::NotReadable => {
+                let sent = if self.sent == json!(HIDDEN) {
+                    HIDDEN.to_string()
+                } else {
+                    sent
+                };
+                format!("{key}: sent {sent}, not checked{note}", key = self.key)
+            }
+        }
+    }
+}
+
+fn display_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => format!("'{s}'"),
+        other => other.to_string(),
+    }
+}
+
+/// What happened when settings were written to one device.
+#[derive(Debug, Clone, Serialize)]
+pub struct WriteOutcome {
+    pub status: WriteStatus,
+    pub fields: Vec<FieldCheck>,
+    /// Written keys that take effect only after the device restarts.
+    pub restart_required_for: Vec<String>,
+    pub error: Option<String>,
+}
+
+impl WriteOutcome {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            status: WriteStatus::Error,
+            fields: Vec::new(),
+            restart_required_for: Vec::new(),
+            error: Some(message.into()),
+        }
+    }
+
+    pub fn from_checks(fields: Vec<FieldCheck>, boot_only: Vec<String>) -> Self {
+        let status = if fields.iter().any(|f| f.result == FieldResult::NotApplied) {
+            WriteStatus::NotApplied
+        } else {
+            WriteStatus::Updated
+        };
+        // Boot-only fields the device took (or whose reported value changed, as in a `pools`
+        // entry where one field was ignored), even when another field failed.
+        let restart_required_for = boot_only
+            .into_iter()
+            .filter(|key| {
+                fields
+                    .iter()
+                    .any(|f| &f.key == key && (f.result != FieldResult::NotApplied || f.changed))
+            })
+            .collect();
+        Self {
+            status,
+            fields,
+            restart_required_for,
+            error: None,
+        }
+    }
+
+    pub fn is_updated(&self) -> bool {
+        self.status == WriteStatus::Updated
+    }
+
+    /// One-line summary such as `updated: stratumUser: 'x' (read back)`.
+    pub fn summary(&self) -> String {
+        if let Some(error) = &self.error {
+            return format!("{label}: {error}", label = self.status.label());
+        }
+        let fields = self
+            .fields
+            .iter()
+            .map(FieldCheck::describe)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut text = format!("{label}: {fields}", label = self.status.label());
+        if !self.restart_required_for.is_empty() {
+            text.push_str(&format!(
+                ". {note}",
+                note = restart_note(&self.restart_required_for, "the device")
+            ));
+        }
+        text
+    }
+
+    pub fn to_command_result(&self) -> CommandResult {
+        CommandResult {
+            success: self.is_updated(),
+            message: self.summary(),
+            data: serde_json::to_value(self).ok(),
+            timestamp: chrono::Utc::now(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{Context, Result};
+
+    fn nerdqaxe_info() -> Value {
+        json!({
+            "deviceModel": "NerdQAxe++",
+            "hostname": "nerdqaxe12",
+            "stratumURL": "public-pool.io",
+            "stratumPort": 21496,
+            "stratumUser": "bc1qold.nerdqaxe12",
+            "fallbackStratumURL": "",
+            "fallbackStratumPort": 0,
+            "fallbackStratumUser": "",
+            "frequency": 600,
+            "coreVoltage": 1150,
+            "fanspeed": 60,
+            "autofanspeed": 2
+        })
+    }
+
+    fn axeos_pools_info() -> Value {
+        json!({
+            "ASICModel": "BM1370",
+            "hostname": "gamma",
+            "manualFanSpeed": 100,
+            "autofanspeed": 1,
+            "primaryPoolIndex": 0,
+            "secondaryPoolIndex": 1,
+            "stratumURL": "pool.example.com",
+            "stratumPort": 3333,
+            "stratumUser": "bc1qold.gamma",
+            "pools": [
+                {"id": 0, "stratumURL": "pool.example.com", "stratumPort": 3333,
+                 "stratumUser": "bc1qold.gamma", "stratumPassword": "*****", "stratumTLS": 0},
+                {"id": 1, "stratumURL": "backup.example.com", "stratumPort": 4444,
+                 "stratumUser": "bc1qold.gamma", "stratumPassword": "*****", "stratumTLS": 0}
+            ]
+        })
+    }
+
+    #[test]
+    fn test_refuses_old_aliases_with_the_firmware_name() -> Result<()> {
+        for (alias, replacement) in [
+            ("pool_url", "stratumURL"),
+            ("poolurl", "stratumURL"),
+            ("pooluser", "stratumUser"),
+            ("pool_user", "stratumUser"),
+            ("frequencyvalue", "frequency"),
+            ("voltagevalue", "coreVoltage"),
+            ("password", "wifiPass"),
+        ] {
+            let input = json!({ alias: "x" });
+            match SettingsUpdate::from_value(&input) {
+                Ok(_) => anyhow::bail!("alias {alias} was accepted"),
+                Err(e) => {
+                    let message = e.to_string();
+                    assert!(message.contains(alias), "{message}");
+                    assert!(message.contains(replacement), "{message}");
+                    assert!(message.contains("nothing was sent"), "{message}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_refuses_unknown_keys() {
+        let result = SettingsUpdate::from_json_str(r#"{"stratumUser": "a", "bogusKey": 1}"#);
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.to_string().contains("'bogusKey'"));
+        }
+    }
+
+    #[test]
+    fn test_refuses_wrong_value_types() {
+        for input in [
+            r#"{"stratumPort": "3333"}"#,
+            r#"{"stratumUser": 5}"#,
+            r#"{"fanspeed": 150}"#,
+            r#"{"coreVoltage": -1}"#,
+            r#"{"frequency": "fast"}"#,
+            r#"{"autofanspeed": 7}"#,
+            r#"[1, 2]"#,
+            r#"{}"#,
+            r#"not json"#,
+        ] {
+            assert!(SettingsUpdate::from_json_str(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn test_accepts_firmware_keys() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(
+            r#"{"stratumURL": "pool.example.com", "stratumPort": 3333, "stratumUser": "bc1q.w",
+                "stratumPassword": "x", "fallbackStratumURL": "b.example.com", "ssid": "net",
+                "wifiPass": "secret", "hostname": "miner", "frequency": 525, "coreVoltage": 1150,
+                "autofanspeed": false, "fanspeed": 80, "overheat_temp": 70}"#,
+        )?;
+        assert_eq!(update.values().len(), 13);
+        // bool autofanspeed is sent as a number so NerdQAxe++ accepts it
+        assert_eq!(update.values()["autofanspeed"], json!(0));
+        Ok(())
+    }
+
+    #[test]
+    fn test_nerdqaxe_body_uses_flat_firmware_keys() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(
+            r#"{"stratumUser": "bc1qnew.nerdqaxe12", "stratumPort": 3333, "frequency": 525,
+                "coreVoltage": 1150, "manualFanSpeed": 70}"#,
+        )?;
+        let body = update.patch_body(&nerdqaxe_info());
+        assert_eq!(
+            body,
+            json!({
+                "stratumUser": "bc1qnew.nerdqaxe12",
+                "stratumPort": 3333,
+                "frequency": 525,
+                "coreVoltage": 1150,
+                "fanspeed": 70
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_fan_key_follows_the_device() -> Result<()> {
+        let update = SettingsUpdate::fan_speed(55)?;
+        let nerdqaxe_body = update.patch_body(&nerdqaxe_info());
+        assert_eq!(nerdqaxe_body, json!({"autofanspeed": 0, "fanspeed": 55}));
+        let axeos_body = update.patch_body(&axeos_pools_info());
+        assert_eq!(axeos_body, json!({"autofanspeed": 0, "manualFanSpeed": 55}));
+        assert!(SettingsUpdate::fan_speed(101).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_axeos_pools_body_keeps_other_pool_fields() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(
+            r#"{"stratumUser": "bc1qnew.gamma", "fallbackStratumPort": 5555, "hostname": "g2"}"#,
+        )?;
+        let body = update.patch_body(&axeos_pools_info());
+        assert_eq!(
+            body,
+            json!({
+                "hostname": "g2",
+                "pools": [
+                    {"id": 0, "stratumURL": "pool.example.com", "stratumPort": 3333,
+                     "stratumUser": "bc1qnew.gamma", "stratumPassword": "*****", "stratumTLS": 0},
+                    {"id": 1, "stratumURL": "backup.example.com", "stratumPort": 5555,
+                     "stratumUser": "bc1qold.gamma", "stratumPassword": "*****", "stratumTLS": 0}
+                ]
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_boot_only_keys() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(
+            r#"{"stratumUser": "u", "hostname": "h", "ssid": "s", "frequency": 500}"#,
+        )?;
+        assert_eq!(
+            update.boot_only_keys(),
+            vec![
+                "hostname".to_string(),
+                "ssid".to_string(),
+                "stratumUser".to_string()
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unreported_key_is_not_applied() -> Result<()> {
+        // NerdQAxe++ v1.0 neither reads nor reports AxeOS's temptarget.
+        let update = SettingsUpdate::from_json_str(r#"{"temptarget": 60, "frequency": 600}"#)?;
+        let checks = update.check(&nerdqaxe_info());
+        let temp = checks
+            .iter()
+            .find(|c| c.key == "temptarget")
+            .context("temptarget checked")?;
+        assert_eq!(temp.result, FieldResult::NotApplied);
+        let outcome = WriteOutcome::from_checks(checks, update.boot_only_keys());
+        assert_eq!(outcome.status, WriteStatus::NotApplied);
+        Ok(())
+    }
+
+    #[test]
+    fn test_partial_write_keeps_restart_note_for_applied_fields() -> Result<()> {
+        let update =
+            SettingsUpdate::from_json_str(r#"{"stratumUser": "bc1qnew.x", "frequency": 650}"#)?;
+        let mut after = nerdqaxe_info();
+        after["stratumUser"] = json!("bc1qnew.x");
+        let outcome = WriteOutcome::from_checks(update.check(&after), update.boot_only_keys());
+        assert_eq!(outcome.status, WriteStatus::NotApplied);
+        assert_eq!(
+            outcome.restart_required_for,
+            vec!["stratumUser".to_string()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_fractional_value_the_firmware_dropped_is_not_applied() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(r#"{"frequency": 600.005}"#)?;
+        assert_eq!(
+            update.check(&nerdqaxe_info())[0].result,
+            FieldResult::NotApplied
+        );
+        // a value AxeOS stores as a 32-bit float still matches
+        let update = SettingsUpdate::from_json_str(r#"{"frequency": 512.3}"#)?;
+        let mut info = axeos_pools_info();
+        info["frequency"] = json!(f64::from(512.3_f32));
+        assert_eq!(update.check(&info)[0].result, FieldResult::Applied);
+        Ok(())
+    }
+
+    #[test]
+    fn test_pools_passthrough_is_validated_compared_and_redacted() -> Result<()> {
+        let bad = SettingsUpdate::from_json_str(r#"{"pools": [{"id": 0, "stratumUrl": "x"}]}"#);
+        assert!(bad.is_err());
+        let no_id = SettingsUpdate::from_json_str(r#"{"pools": [{"stratumURL": "x"}]}"#);
+        assert!(no_id.is_err());
+
+        let update = SettingsUpdate::from_json_str(
+            r#"{"pools": [{"id": 1, "stratumUser": "bc1qnew.gamma", "stratumPassword": "s3cret"}]}"#,
+        )?;
+        assert!(!update.redacted().to_string().contains("s3cret"));
+        let mut after = axeos_pools_info();
+        let checks = update.check(&after);
+        assert_eq!(checks[0].result, FieldResult::NotApplied);
+        assert!(!serde_json::to_string(&checks)?.contains("s3cret"));
+        after["pools"][1]["stratumUser"] = json!("bc1qnew.gamma");
+        assert_eq!(update.check(&after)[0].result, FieldResult::Applied);
+        // a NerdQAxe++ does not have pools
+        assert_eq!(
+            update.check(&nerdqaxe_info())[0].result,
+            FieldResult::NotApplied
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unlisted_pool_slot_starts_empty() -> Result<()> {
+        // Slot 1 is not configured, so AxeOS lists only slots 0 and 3.
+        let mut info = axeos_pools_info();
+        info["pools"][1]["id"] = json!(3);
+        let update = SettingsUpdate::from_json_str(r#"{"fallbackStratumUser": "bc1qnew.gamma"}"#)?;
+        let body = update.patch_body(&info);
+        assert_eq!(
+            body,
+            json!({"pools": [{"id": 1, "stratumUser": "bc1qnew.gamma", "stratumPassword": "*****"}]})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_pool_fields_read_back_from_pool_entry_on_axeos_pools() -> Result<()> {
+        // stratumV2RequireAuth exists only inside AxeOS v2.15+ pool entries
+        let update = SettingsUpdate::from_json_str(
+            r#"{"stratumV2RequireAuth": true, "fallbackStratumUser": "bc1qnew.gamma"}"#,
+        )?;
+        let mut after = axeos_pools_info();
+        after["pools"][0]["stratumV2RequireAuth"] = json!(true);
+        after["pools"][1]["stratumUser"] = json!("bc1qnew.gamma");
+        let checks = update.check(&after);
+        assert!(
+            checks.iter().all(|c| c.result == FieldResult::Applied),
+            "{checks:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_axeos_display_offset_is_not_checked_but_nerdqaxe_rejects_it() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(r#"{"displayOffset": 10}"#)?;
+        assert_eq!(
+            update.check(&axeos_pools_info())[0].result,
+            FieldResult::NotReadable
+        );
+        assert_eq!(
+            update.check(&nerdqaxe_info())[0].result,
+            FieldResult::NotApplied
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_structured_type_mismatch_is_not_applied() -> Result<()> {
+        // NerdQAxe++ v1.1 ignores an object where it expects a number.
+        let update = SettingsUpdate::from_json_str(r#"{"fans": [{"mode": {}}]}"#)?;
+        let mut info = nerdqaxe_info();
+        info["fans"] = json!([{"mode": 2, "manualSpeed": 60}]);
+        assert_eq!(update.check(&info)[0].result, FieldResult::NotApplied);
+        Ok(())
+    }
+
+    #[test]
+    fn test_integer_settings_compare_exactly() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(r#"{"frequency": 600.00001}"#)?;
+        // NerdQAxe++ reports the integer it kept
+        assert_eq!(
+            update.check(&nerdqaxe_info())[0].result,
+            FieldResult::NotApplied
+        );
+        // an integer sent to AxeOS, which reports a float, still matches
+        let update = SettingsUpdate::from_json_str(r#"{"frequency": 525}"#)?;
+        let mut info = axeos_pools_info();
+        info["frequency"] = json!(525.0);
+        assert_eq!(update.check(&info)[0].result, FieldResult::Applied);
+        Ok(())
+    }
+
+    #[test]
+    fn test_nerdqaxe_v1_1_pool_mode_read_from_stratum_object() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(r#"{"poolMode": 1, "poolBalance": 50}"#)?;
+        let mut info = nerdqaxe_info();
+        info["stratum"] = json!({"poolMode": 1, "poolBalance": 50, "pools": []});
+        assert!(
+            update
+                .check(&info)
+                .iter()
+                .all(|c| c.result == FieldResult::Applied)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_display_offset_on_axeos_without_it_is_not_applied() -> Result<()> {
+        // AxeOS v2.10 and older: no manualFanSpeed, no displayOffset
+        let update = SettingsUpdate::from_json_str(r#"{"displayOffset": 10}"#)?;
+        let mut info = axeos_pools_info();
+        if let Some(fields) = info.as_object_mut() {
+            fields.remove("manualFanSpeed");
+        }
+        assert_eq!(update.check(&info)[0].result, FieldResult::NotApplied);
+        Ok(())
+    }
+
+    #[test]
+    fn test_partly_applied_pools_write_keeps_restart_note() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(
+            r#"{"pools": [{"id": 0, "stratumUser": "bc1qnew.gamma", "stratumShareWarning": false}]}"#,
+        )?;
+        let before = axeos_pools_info();
+        let mut after = axeos_pools_info();
+        after["pools"][0]["stratumUser"] = json!("bc1qnew.gamma");
+        let checks = update.check_against(&before, &after);
+        assert_eq!(checks[0].result, FieldResult::NotApplied);
+        let outcome = WriteOutcome::from_checks(checks, update.boot_only_keys());
+        assert_eq!(outcome.restart_required_for, vec!["pools".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_new_firmware_keys_accepted() -> Result<()> {
+        SettingsUpdate::from_json_str(
+            r#"{"stratumV2ChannelType": "extended", "fallbackStratumV2AuthorityPubkey": "k",
+                "poolBalance": 50}"#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_check_compares_each_field() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(
+            r#"{"stratumUser": "bc1qnew.nerdqaxe12", "frequency": 525, "stratumPassword": "pw",
+                "hostname": "nerdqaxe12.local"}"#,
+        )?;
+        let mut info = nerdqaxe_info();
+        info["stratumUser"] = json!("bc1qnew.nerdqaxe12");
+        info["frequency"] = json!(500);
+        let checks = update.check(&info);
+        let result = |key: &str| {
+            checks
+                .iter()
+                .find(|c| c.key == key)
+                .map(|c| c.result)
+                .unwrap_or(FieldResult::NotReadable)
+        };
+        assert_eq!(result("stratumUser"), FieldResult::Applied);
+        assert_eq!(result("frequency"), FieldResult::NotApplied);
+        assert_eq!(result("stratumPassword"), FieldResult::NotReadable);
+        assert_eq!(result("hostname"), FieldResult::Applied);
+        let outcome = WriteOutcome::from_checks(checks, vec!["stratumUser".to_string()]);
+        assert_eq!(outcome.status, WriteStatus::NotApplied);
+        // the pool user did apply, so its restart note stays
+        assert_eq!(
+            outcome.restart_required_for,
+            vec!["stratumUser".to_string()]
+        );
+        let summary = outcome.summary();
+        assert!(
+            summary.contains("frequency: sent 525, device reports 500"),
+            "{summary}"
+        );
+        assert!(!summary.contains("pw'"), "{summary}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_fan_readback_and_auto_hint() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(r#"{"fanspeed": 80}"#)?;
+        let checks = update.check(&nerdqaxe_info());
+        assert_eq!(checks[0].result, FieldResult::NotApplied);
+        assert!(
+            checks[0]
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("automatic fan control"))
+        );
+        let mut info = axeos_pools_info();
+        info["manualFanSpeed"] = json!(80);
+        assert_eq!(update.check(&info)[0].result, FieldResult::Applied);
+        Ok(())
+    }
+
+    #[test]
+    fn test_check_against_notes_unchanged_values() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(r#"{"stratumUser": "bc1qold.nerdqaxe12"}"#)?;
+        let info = nerdqaxe_info();
+        let checks = update.check_against(&info, &info);
+        assert_eq!(checks[0].result, FieldResult::Applied);
+        assert_eq!(
+            checks[0].describe(),
+            "stratumUser: 'bc1qold.nerdqaxe12' (read back; it already had this value)"
+        );
+
+        let update = SettingsUpdate::pool_user("bc1qnew.nerdqaxe12");
+        let mut after = nerdqaxe_info();
+        after["stratumUser"] = json!("bc1qnew.nerdqaxe12");
+        let checks = update.check_against(&nerdqaxe_info(), &after);
+        assert_eq!(
+            checks[0].describe(),
+            "stratumUser: 'bc1qnew.nerdqaxe12' (read back)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_restart_note_wording() {
+        assert_eq!(
+            restart_note(&["stratumUser".to_string()], "nerdqaxe12"),
+            "stratumUser takes effect after nerdqaxe12 restarts"
+        );
+        assert_eq!(
+            restart_note(&["ssid".to_string(), "wifiPass".to_string()], "m"),
+            "ssid, wifiPass take effect after m restarts"
+        );
+    }
+
+    #[test]
+    fn test_redacted_hides_secrets() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(
+            r#"{"wifiPass": "hunter2", "stratumPassword": "x", "ssid": "net"}"#,
+        )?;
+        let shown = update.redacted().to_string();
+        assert!(!shown.contains("hunter2"));
+        assert!(shown.contains("net"));
+        Ok(())
+    }
+}
