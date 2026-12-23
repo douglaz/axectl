@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to release'
+        description: 'Tag to release. An existing tag is released as it is.'
         required: true
         type: string
+  # Test run: builds everything and publishes nothing.
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,84 +22,54 @@ env:
 permissions:
   contents: read
 
-# Two runs for one tag must not upload at the same time.
+# Two runs for one tag must not publish at the same time.
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  create-release:
-    name: Create Release
+  prepare:
+    name: Check Tag
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     outputs:
       tag: ${{ steps.get_tag.outputs.tag }}
-    
+      commit: ${{ steps.get_tag.outputs.commit }}
+      tagged: ${{ steps.get_tag.outputs.tagged }}
     steps:
-    - name: Checkout code
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-        fetch-depth: 0
-
-    - name: Get tag
+    - name: Get tag and commit
       id: get_tag
       env:
         INPUT_TAG: ${{ inputs.tag }}
+        REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+      shell: bash
       run: |
-        TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
-        TAG="${TAG#refs/tags/}"
-        if [[ ! "$TAG" =~ ^v[A-Za-z0-9._+@-]+$ ]] || ! git check-ref-format "refs/tags/$TAG"; then
-          echo "::error::Invalid release tag"
-          exit 1
+        if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+          TAG="v0.0.0-test"
+          COMMIT="$GITHUB_SHA"
+        else
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[A-Za-z0-9._+-]+$ ]] || ! git check-ref-format "refs/tags/$TAG"; then
+            echo "::error::Invalid release tag. Write it like v1.0.0, without refs/tags/."
+            exit 1
+          fi
+          COMMIT="$GITHUB_SHA"
+          TAGGED="$GITHUB_SHA"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            # Release the tagged commit if the tag exists, else the selected branch.
+            # The last match is the commit, also for an annotated tag.
+            TAGGED="$(git ls-remote "$REPO_URL" "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk -v tag="refs/tags/$TAG" '$2 == tag || $2 == tag "^{}" { commit = $1 } END { print commit }')"
+            COMMIT="${TAGGED:-$GITHUB_SHA}"
+          fi
         fi
         echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-    - name: Generate changelog
-      id: changelog
-      env:
-        TAG: ${{ steps.get_tag.outputs.tag }}
-      run: |
-        if [ -f CHANGELOG.md ]; then
-          echo "changelog<<EOF" >> $GITHUB_OUTPUT
-          sed -n "/^## \[${TAG}\]/,/^## \[/p" CHANGELOG.md | head -n -1 >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-        else
-          echo "changelog=Release ${TAG}" >> $GITHUB_OUTPUT
-        fi
-
-    - name: Create Release
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        GH_REPO: ${{ github.repository }}
-        TAG: ${{ steps.get_tag.outputs.tag }}
-        PRERELEASE: ${{ contains(steps.get_tag.outputs.tag, '-') }}
-        NOTES: |
-          ## axectl ${{ steps.get_tag.outputs.tag }}
-          
-          ${{ steps.changelog.outputs.changelog }}
-          
-          ### Installation
-          
-          Download the appropriate binary for your platform below, or use one of these methods:
-          
-          ```bash
-          # Using Nix
-          nix run 'git+https://github.com/douglaz/axectl.git#${{ steps.get_tag.outputs.tag }}'
-
-          # Using Cargo
-          cargo install --git https://github.com/douglaz/axectl.git --tag ${{ steps.get_tag.outputs.tag }}
-          ```
-          
-          ### Checksums
-          
-          See `checksums.txt` for SHA256 checksums of all binaries.
-      run: gh release create "$TAG" --target "$GITHUB_SHA" --title "axectl $TAG" --notes "$NOTES" --prerelease="$PRERELEASE"
+        echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+        # Empty if the tag does not exist yet
+        echo "tagged=${TAGGED:-}" >> "$GITHUB_OUTPUT"
+        echo "Building $TAG from $COMMIT"
 
   build-release:
     name: Build Release (${{ matrix.target }})
-    needs: create-release
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -103,32 +77,33 @@ jobs:
           # Linux Static Binaries (Primary)
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            name: axectl-x86_64-linux-musl.tar.gz
+            platform: linux-x86_64
             primary: true
             
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            name: axectl-aarch64-linux-musl.tar.gz
+            os: ubuntu-24.04-arm
+            platform: linux-aarch64
             primary: true
             
           # macOS (Secondary)
           - target: x86_64-apple-darwin
             os: macos-latest
-            name: axectl-x86_64-macos.tar.gz
+            platform: macos-x86_64
             
           - target: aarch64-apple-darwin
             os: macos-latest
-            name: axectl-aarch64-macos.tar.gz
+            platform: macos-aarch64
             
           # Windows (Secondary)
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            name: axectl-x86_64-windows.zip
+            platform: windows-x86_64
     
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        ref: ${{ needs.prepare.outputs.commit }}
         persist-credentials: false
 
     - name: Install Rust toolchain
@@ -143,86 +118,147 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y musl-tools pkg-config
-        if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-        fi
-
-    # Cross compilation setup for aarch64-linux
-    - name: Setup cross compilation (aarch64-linux)
-      if: matrix.target == 'aarch64-unknown-linux-musl'
-      run: |
-        echo "CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-        echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
 
     # musl static linking setup
-    - name: Setup musl linking (x86_64-linux)
-      if: matrix.target == 'x86_64-unknown-linux-musl'
+    - name: Setup musl linking (Linux)
+      if: contains(matrix.target, 'linux-musl')
       run: |
-        echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> $GITHUB_ENV
-        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> $GITHUB_ENV
+        {
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
+          echo "CC_aarch64_unknown_linux_musl=musl-gcc"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
+        } >> "$GITHUB_ENV"
 
     - name: Build release binary
       run: cargo build --release --target ${{ matrix.target }}
 
-    - name: Create package (Unix)
-      if: matrix.os != 'windows-latest'
-      run: |
-        cd target/${{ matrix.target }}/release
-        tar czf ../../../${{ matrix.name }} axectl
-        cd ../../..
-        sha256sum ${{ matrix.name }} >> checksums.txt
+    - name: Test that the binary runs (Linux)
+      if: contains(matrix.target, 'linux-musl')
+      run: ./target/${{ matrix.target }}/release/axectl --version
 
-    - name: Create package (Windows)
-      if: matrix.os == 'windows-latest'
+    # axectl.sh downloads these files: keep the names and the folder inside.
+    - name: Create package
+      shell: bash
+      env:
+        PLATFORM: ${{ matrix.platform }}
       run: |
-        cd target/${{ matrix.target }}/release
-        7z a ../../../${{ matrix.name }} axectl.exe
-        cd ../../..
-        certutil -hashfile ${{ matrix.name }} SHA256 >> checksums.txt
+        mkdir "$PLATFORM"
+        case "$PLATFORM" in
+          windows-*)
+            cp target/${{ matrix.target }}/release/axectl.exe "$PLATFORM"/
+            7z a "axectl-$PLATFORM.zip" "$PLATFORM"
+            ;;
+          *)
+            cp target/${{ matrix.target }}/release/axectl "$PLATFORM"/
+            tar czf "axectl-$PLATFORM.tar.gz" "$PLATFORM"
+            ;;
+        esac
 
     - name: Upload build artifacts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: release-${{ matrix.target }}
-        path: |
-          ${{ matrix.name }}
-          checksums.txt
+        path: axectl-${{ matrix.platform }}.*
         if-no-files-found: error
 
-  upload-assets:
-    name: Upload Release Assets
-    needs: [create-release, build-release]
-    permissions:
-      contents: write
+  checksums:
+    name: Create Checksums
+    needs: build-release
     runs-on: ubuntu-latest
-    
+
     steps:
     - name: Download build artifacts
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         pattern: release-*
         path: dist
+        merge-multiple: true
 
-    - name: Combine checksums
-      run: cat dist/*/checksums.txt | sort -u > checksums.txt
+    - name: Generate checksums
+      run: |
+        cd dist
+        sha256sum -- axectl-* > checksums.txt
+        sha256sum --check checksums.txt
+        # One archive for each of the five targets
+        test "$(wc -l < checksums.txt)" -eq 5
 
-    - name: Upload assets to release
+    - name: Upload release files
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: dist
+        path: dist
+        if-no-files-found: error
+
+  create-release:
+    name: Create Release
+    needs: [prepare, checksums]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ needs.prepare.outputs.commit }}
+        persist-credentials: false
+
+    - name: Download release files
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: dist
+        path: dist
+
+    - name: Generate changelog
+      id: changelog
+      env:
+        TAG: ${{ needs.prepare.outputs.tag }}
+      run: |
+        if [ -f CHANGELOG.md ]; then
+          echo "changelog<<EOF" >> $GITHUB_OUTPUT
+          sed -n "/^## \[${TAG}\]/,/^## \[/p" CHANGELOG.md | head -n -1 >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+        else
+          echo "changelog=Release ${TAG}" >> $GITHUB_OUTPUT
+        fi
+
+    # The release becomes public only after every file is uploaded.
+    - name: Create Release
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         GH_REPO: ${{ github.repository }}
-        TAG: ${{ needs.create-release.outputs.tag }}
+        TAG: ${{ needs.prepare.outputs.tag }}
+        REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        COMMIT: ${{ needs.prepare.outputs.commit }}
+        TAGGED: ${{ needs.prepare.outputs.tagged }}
+        PRERELEASE: ${{ contains(needs.prepare.outputs.tag, '-') }}
+        NOTES: |
+          ## axectl ${{ needs.prepare.outputs.tag }}
+          
+          ${{ steps.changelog.outputs.changelog }}
+          
+          ### Installation
+          
+          Download the appropriate binary for your platform below, or use one of these methods:
+          
+          ```bash
+          # Using Nix
+          nix run 'git+https://github.com/douglaz/axectl.git?ref=refs/tags/${{ needs.prepare.outputs.tag }}'
+
+          # Using Cargo
+          cargo install --git https://github.com/douglaz/axectl.git --tag ${{ needs.prepare.outputs.tag }}
+          ```
+          
+          ### Checksums
+          
+          See `checksums.txt` for SHA256 checksums of all binaries.
+      shell: bash
       run: |
-        # On a retry, upload only what is missing. Never replace a published file.
-        # First clear the empty assets that a failed upload can leave behind.
-        gh release view "$TAG" --json assets --jq '.assets[] | select(.state != "uploaded") | .apiUrl' > leftovers.txt
-        while read -r url; do gh api --method DELETE "$url"; done < leftovers.txt
-        gh release view "$TAG" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' > published.txt
-        for file in dist/*/axectl-* checksums.txt; do
-          name="${file##*/}"
-          if grep -Fxq -- "$name" published.txt; then
-            gh release download "$TAG" --pattern "$name" --dir published
-            cmp "$file" "published/$name"
-          else
-            gh release upload "$TAG" "$file"
-          fi
-        done
+        TAGGED_NOW="$(git ls-remote "$REPO_URL" "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk -v tag="refs/tags/$TAG" '$2 == tag || $2 == tag "^{}" { commit = $1 } END { print commit }')"
+        if [ "$TAGGED_NOW" != "$TAGGED" ]; then
+          echo "::error::The tag $TAG was created, moved or deleted during the build"
+          exit 1
+        fi
+        gh release create "$TAG" dist/* --target "$COMMIT" --title "axectl $TAG" --notes "$NOTES" --prerelease="$PRERELEASE"
