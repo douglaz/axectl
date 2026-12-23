@@ -3,8 +3,8 @@ use rmcp::{
     ErrorData as McpError, RoleServer,
     handler::server::ServerHandler,
     model::{
-        CallToolRequestParam, CallToolResult, Content, ListToolsResult, PaginatedRequestParam,
-        ServerCapabilities, ServerInfo, Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
     },
     schemars,
     service::{RequestContext, ServiceExt},
@@ -195,11 +195,13 @@ impl AxectlMcpServer {
                     "devices": devices,
                     "count": devices.len(),
                 });
-                CallToolResult::success(vec![Content::text(
+                CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&result).unwrap_or_else(|e| e.to_string()),
                 )])
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("Discovery failed: {e}"))]),
+            Err(e) => {
+                CallToolResult::error(vec![ContentBlock::text(format!("Discovery failed: {e}"))])
+            }
         }
     }
 
@@ -215,7 +217,7 @@ impl AxectlMcpServer {
         let cache_dir = match get_cache_dir(self.config.cache_dir.as_deref()) {
             Ok(dir) => dir,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error getting cache dir: {e}"
                 ))]);
             }
@@ -258,7 +260,7 @@ impl AxectlMcpServer {
             "cached": true,
         });
 
-        CallToolResult::success(vec![Content::text(
+        CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&result).unwrap_or_else(|e| e.to_string()),
         )])
     }
@@ -270,25 +272,27 @@ impl AxectlMcpServer {
     ) -> CallToolResult {
         let device_info = match self.get_device_from_cache(&device).await {
             Ok(d) => d,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("Error: {e}"))]),
+            Err(e) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!("Error: {e}"))]);
+            }
         };
 
         let client = match AxeOsClient::new(&device_info.ip_address) {
             Ok(c) => c,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error creating client: {e}"
                 ))]);
             }
         };
 
         match client.get_system_stats().await {
-            Ok(stats) => CallToolResult::success(vec![Content::text(
+            Ok(stats) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string_pretty(&stats).unwrap_or_else(|e| e.to_string()),
             )]),
-            Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("Failed to get stats: {e}"))])
-            }
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "Failed to get stats: {e}"
+            ))]),
         }
     }
 
@@ -299,25 +303,27 @@ impl AxectlMcpServer {
     ) -> CallToolResult {
         let device_info = match self.get_device_from_cache(&device).await {
             Ok(d) => d,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("Error: {e}"))]),
+            Err(e) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!("Error: {e}"))]);
+            }
         };
 
         let client = match AxeOsClient::new(&device_info.ip_address) {
             Ok(c) => c,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error creating client: {e}"
                 ))]);
             }
         };
 
         match client.get_system_info().await {
-            Ok(info) => CallToolResult::success(vec![Content::text(
+            Ok(info) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string_pretty(&info).unwrap_or_else(|e| e.to_string()),
             )]),
-            Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("Failed to get config: {e}"))])
-            }
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "Failed to get config: {e}"
+            ))]),
         }
     }
 
@@ -327,20 +333,22 @@ impl AxectlMcpServer {
         SetFanSpeedRequest { device, speed }: SetFanSpeedRequest,
     ) -> CallToolResult {
         if speed > 100 {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "Fan speed must be between 0 and 100",
             )]);
         }
 
         let device_info = match self.get_device_from_cache(&device).await {
             Ok(d) => d,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("Error: {e}"))]),
+            Err(e) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!("Error: {e}"))]);
+            }
         };
 
         let client = match AxeOsClient::new(&device_info.ip_address) {
             Ok(c) => c,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error creating client: {e}"
                 ))]);
             }
@@ -350,14 +358,14 @@ impl AxectlMcpServer {
             Ok(result) => {
                 let text = serde_json::to_string_pretty(&result).unwrap_or_else(|e| e.to_string());
                 if result.success {
-                    CallToolResult::success(vec![Content::text(text)])
+                    CallToolResult::success(vec![ContentBlock::text(text)])
                 } else {
-                    CallToolResult::error(vec![Content::text(text)])
+                    CallToolResult::error(vec![ContentBlock::text(text)])
                 }
             }
-            Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("Failed to set fan speed: {e}"))])
-            }
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "Failed to set fan speed: {e}"
+            ))]),
         }
     }
 
@@ -368,23 +376,25 @@ impl AxectlMcpServer {
     ) -> CallToolResult {
         let device_info = match self.get_device_from_cache(&device).await {
             Ok(d) => d,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("Error: {e}"))]),
+            Err(e) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!("Error: {e}"))]);
+            }
         };
 
         let client = match AxeOsClient::new(&device_info.ip_address) {
             Ok(c) => c,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error creating client: {e}"
                 ))]);
             }
         };
 
         match client.restart_system().await {
-            Ok(result) => CallToolResult::success(vec![Content::text(
+            Ok(result) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string_pretty(&result).unwrap_or_else(|e| e.to_string()),
             )]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "Failed to restart device: {e}"
             ))]),
         }
@@ -397,13 +407,15 @@ impl AxectlMcpServer {
     ) -> CallToolResult {
         let device_info = match self.get_device_from_cache(&device).await {
             Ok(d) => d,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("Error: {e}"))]),
+            Err(e) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!("Error: {e}"))]);
+            }
         };
 
         let client = match AxeOsClient::new(&device_info.ip_address) {
             Ok(c) => c,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error creating client: {e}"
                 ))]);
             }
@@ -412,7 +424,7 @@ impl AxectlMcpServer {
         let update = match SettingsUpdate::from_value(&settings) {
             Ok(update) => update,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Invalid settings: {e}"
                 ))]);
             }
@@ -422,9 +434,9 @@ impl AxectlMcpServer {
         let result = client.write_settings(&update).await.to_command_result();
         let text = serde_json::to_string_pretty(&result).unwrap_or_else(|e| e.to_string());
         if result.success {
-            CallToolResult::success(vec![Content::text(text)])
+            CallToolResult::success(vec![ContentBlock::text(text)])
         } else {
-            CallToolResult::error(vec![Content::text(text)])
+            CallToolResult::error(vec![ContentBlock::text(text)])
         }
     }
 
@@ -432,25 +444,27 @@ impl AxectlMcpServer {
     async fn wifi_scan(&self, WifiScanRequest { device }: WifiScanRequest) -> CallToolResult {
         let device_info = match self.get_device_from_cache(&device).await {
             Ok(d) => d,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("Error: {e}"))]),
+            Err(e) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!("Error: {e}"))]);
+            }
         };
 
         let client = match AxeOsClient::new(&device_info.ip_address) {
             Ok(c) => c,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error creating client: {e}"
                 ))]);
             }
         };
 
         match client.scan_wifi().await {
-            Ok(result) => CallToolResult::success(vec![Content::text(
+            Ok(result) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string_pretty(&result).unwrap_or_else(|e| e.to_string()),
             )]),
-            Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("Failed to scan WiFi: {e}"))])
-            }
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "Failed to scan WiFi: {e}"
+            ))]),
         }
     }
 
@@ -466,7 +480,7 @@ impl AxectlMcpServer {
         let cache_dir = match get_cache_dir(self.config.cache_dir.as_deref()) {
             Ok(dir) => dir,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error getting cache dir: {e}"
                 ))]);
             }
@@ -487,7 +501,7 @@ impl AxectlMcpServer {
         }
 
         if !all.unwrap_or(false) && device_type.is_none() && ip_addresses.is_none() {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "Must specify --all, --device-type, or --ip-address",
             )]);
         }
@@ -523,7 +537,7 @@ impl AxectlMcpServer {
             }
         }
 
-        CallToolResult::success(vec![Content::text(
+        CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&serde_json::json!({
                 "results": results,
                 "total": results.len(),
@@ -543,7 +557,7 @@ impl AxectlMcpServer {
         }: BulkSetFanSpeedRequest,
     ) -> CallToolResult {
         if speed > 100 {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "Fan speed must be between 0 and 100",
             )]);
         }
@@ -551,7 +565,7 @@ impl AxectlMcpServer {
         let cache_dir = match get_cache_dir(self.config.cache_dir.as_deref()) {
             Ok(dir) => dir,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error getting cache dir: {e}"
                 ))]);
             }
@@ -572,7 +586,7 @@ impl AxectlMcpServer {
         }
 
         if !all.unwrap_or(false) && device_type.is_none() && ip_addresses.is_none() {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "Must specify --all, --device-type, or --ip-address",
             )]);
         }
@@ -611,7 +625,7 @@ impl AxectlMcpServer {
             }
         }
 
-        CallToolResult::success(vec![Content::text(
+        CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&serde_json::json!({
                 "results": results,
                 "total": results.len(),
@@ -635,7 +649,7 @@ impl AxectlMcpServer {
         let cache_dir = match get_cache_dir(self.config.cache_dir.as_deref()) {
             Ok(dir) => dir,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error getting cache dir: {e}"
                 ))]);
             }
@@ -656,7 +670,7 @@ impl AxectlMcpServer {
         }
 
         if !all.unwrap_or(false) && device_type.is_none() && ip_addresses.is_none() {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "Must specify --all, --device-type, or --ip-address",
             )]);
         }
@@ -710,7 +724,7 @@ impl AxectlMcpServer {
             }
         }
 
-        CallToolResult::success(vec![Content::text(
+        CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&serde_json::json!({
                 "results": results,
                 "total": results.len(),
@@ -723,30 +737,22 @@ impl AxectlMcpServer {
 
 // Helper function to create a Tool with proper types
 fn create_tool(name: &'static str, description: &'static str, schema: serde_json::Value) -> Tool {
-    Tool {
-        name: name.into(),
-        description: Some(description.into()),
-        input_schema: Arc::new(schema.as_object().unwrap().clone()),
-        output_schema: None,
-        annotations: None,
-        title: None,
-        icons: None,
-        meta: None,
-    }
+    Tool::new(
+        name,
+        description,
+        Arc::new(schema.as_object().unwrap().clone()),
+    )
 }
 
 // Implement ServerHandler trait
 impl ServerHandler for AxectlMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
-            ..Default::default()
-        }
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }
 
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParam>,
+        _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let tools = vec![
@@ -962,18 +968,14 @@ impl ServerHandler for AxectlMcpServer {
             ),
         ];
 
-        Ok(ListToolsResult {
-            tools,
-            next_cursor: None,
-            meta: None,
-        })
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
         &self,
-        request: CallToolRequestParam,
+        request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         // Get arguments or use empty object if none provided
         let args = request.arguments.unwrap_or_default();
         let args_value = serde_json::Value::Object(args);
@@ -985,77 +987,77 @@ impl ServerHandler for AxectlMcpServer {
                     .map_err(|e| {
                         McpError::invalid_params(format!("Invalid parameters: {}", e), None)
                     })?;
-                Ok(self.discover_devices(params).await)
+                Ok(self.discover_devices(params).await.into())
             }
             "list_devices" => {
                 let params: ListDevicesRequest = serde_json::from_value(args_value.clone())
                     .map_err(|e| {
                         McpError::invalid_params(format!("Invalid parameters: {}", e), None)
                     })?;
-                Ok(self.list_devices(params).await)
+                Ok(self.list_devices(params).await.into())
             }
             "get_device_stats" => {
                 let params: GetDeviceStatsRequest = serde_json::from_value(args_value.clone())
                     .map_err(|e| {
                         McpError::invalid_params(format!("Invalid parameters: {}", e), None)
                     })?;
-                Ok(self.get_device_stats(params).await)
+                Ok(self.get_device_stats(params).await.into())
             }
             "get_device_config" => {
                 let params: GetDeviceConfigRequest = serde_json::from_value(args_value.clone())
                     .map_err(|e| {
                         McpError::invalid_params(format!("Invalid parameters: {}", e), None)
                     })?;
-                Ok(self.get_device_config(params).await)
+                Ok(self.get_device_config(params).await.into())
             }
             "set_fan_speed" => {
                 let params: SetFanSpeedRequest = serde_json::from_value(args_value.clone())
                     .map_err(|e| {
                         McpError::invalid_params(format!("Invalid parameters: {}", e), None)
                     })?;
-                Ok(self.set_fan_speed(params).await)
+                Ok(self.set_fan_speed(params).await.into())
             }
             "restart_device" => {
                 let params: RestartDeviceRequest = serde_json::from_value(args_value.clone())
                     .map_err(|e| {
                         McpError::invalid_params(format!("Invalid parameters: {}", e), None)
                     })?;
-                Ok(self.restart_device(params).await)
+                Ok(self.restart_device(params).await.into())
             }
             "update_settings" => {
                 let params: UpdateSettingsRequest = serde_json::from_value(args_value.clone())
                     .map_err(|e| {
                         McpError::invalid_params(format!("Invalid parameters: {}", e), None)
                     })?;
-                Ok(self.update_settings(params).await)
+                Ok(self.update_settings(params).await.into())
             }
             "wifi_scan" => {
                 let params: WifiScanRequest =
                     serde_json::from_value(args_value.clone()).map_err(|e| {
                         McpError::invalid_params(format!("Invalid parameters: {}", e), None)
                     })?;
-                Ok(self.wifi_scan(params).await)
+                Ok(self.wifi_scan(params).await.into())
             }
             "bulk_restart" => {
                 let params: BulkRestartRequest = serde_json::from_value(args_value.clone())
                     .map_err(|e| {
                         McpError::invalid_params(format!("Invalid parameters: {}", e), None)
                     })?;
-                Ok(self.bulk_restart(params).await)
+                Ok(self.bulk_restart(params).await.into())
             }
             "bulk_set_fan_speed" => {
                 let params: BulkSetFanSpeedRequest = serde_json::from_value(args_value.clone())
                     .map_err(|e| {
                         McpError::invalid_params(format!("Invalid parameters: {}", e), None)
                     })?;
-                Ok(self.bulk_set_fan_speed(params).await)
+                Ok(self.bulk_set_fan_speed(params).await.into())
             }
             "bulk_update_bitcoin_address" => {
                 let params: BulkUpdateBitcoinAddressRequest = serde_json::from_value(args_value)
                     .map_err(|e| {
                         McpError::invalid_params(format!("Invalid parameters: {}", e), None)
                     })?;
-                Ok(self.bulk_update_bitcoin_address(params).await)
+                Ok(self.bulk_update_bitcoin_address(params).await.into())
             }
             _ => Err(McpError::invalid_request(
                 format!("Unknown tool: {}", request.name),
@@ -1067,3 +1069,104 @@ impl ServerHandler for AxectlMcpServer {
 
 // DeviceFilter already has FromStr implementation in api::models
 use std::str::FromStr;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::ErrorCode;
+    use rmcp::service::ServiceError;
+
+    #[tokio::test]
+    async fn test_mcp_server_list_tools_and_call_tool() {
+        let temp_dir = tempfile::tempdir().expect("create tempdir");
+        let server = AxectlMcpServer::new(McpServerConfig {
+            cache_dir: Some(temp_dir.path().to_path_buf()),
+        });
+
+        let info = server.get_info();
+        assert!(info.capabilities.tools.is_some());
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let service = server.serve(server_io).await?;
+            service.waiting().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let client = ().serve(client_io).await.expect("connect mcp client");
+
+        let tools_result = client.list_tools(None).await.expect("list_tools");
+        let tool_names: Vec<&str> = tools_result.tools.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(
+            tool_names,
+            vec![
+                "discover_devices",
+                "list_devices",
+                "get_device_stats",
+                "get_device_config",
+                "set_fan_speed",
+                "restart_device",
+                "update_settings",
+                "wifi_scan",
+                "bulk_restart",
+                "bulk_set_fan_speed",
+                "bulk_update_bitcoin_address",
+            ]
+        );
+
+        let list_res = client
+            .call_tool(
+                CallToolRequestParams::new("list_devices").with_arguments(
+                    serde_json::json!({ "no_stats": true })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .expect("call list_devices");
+        assert_eq!(list_res.is_error, Some(false));
+        let text = list_res.content[0]
+            .as_text()
+            .expect("text content block")
+            .text
+            .as_str();
+        let parsed: serde_json::Value = serde_json::from_str(text).expect("valid json");
+        assert_eq!(parsed["count"], 0);
+        assert_eq!(parsed["cached"], true);
+
+        let fan_err = client
+            .call_tool(
+                CallToolRequestParams::new("set_fan_speed").with_arguments(
+                    serde_json::json!({ "device": "miner-1", "speed": 101 })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .expect("call set_fan_speed");
+        assert_eq!(fan_err.is_error, Some(true));
+
+        let unknown_err = client
+            .call_tool(CallToolRequestParams::new("nonexistent_tool"))
+            .await
+            .expect_err("unknown tool should error");
+        match unknown_err {
+            ServiceError::McpError(err) => assert_eq!(err.code, ErrorCode::INVALID_REQUEST),
+            other => panic!("expected McpError INVALID_REQUEST, got {other:?}"),
+        }
+
+        let invalid_params_err = client
+            .call_tool(CallToolRequestParams::new("get_device_stats"))
+            .await
+            .expect_err("missing required param should error");
+        match invalid_params_err {
+            ServiceError::McpError(err) => assert_eq!(err.code, ErrorCode::INVALID_PARAMS),
+            other => panic!("expected McpError INVALID_PARAMS, got {other:?}"),
+        }
+
+        client.cancel().await.expect("cancel client");
+        let _ = server_task.await;
+    }
+}
