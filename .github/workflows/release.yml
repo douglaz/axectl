@@ -15,49 +15,63 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+permissions:
+  contents: read
+
+# Two runs for one tag must not upload at the same time.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   create-release:
     name: Create Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
-      upload_url: ${{ steps.create_release.outputs.upload_url }}
-      release_id: ${{ steps.create_release.outputs.id }}
+      tag: ${{ steps.get_tag.outputs.tag }}
     
     steps:
     - name: Checkout code
-      uses: actions/checkout@v6
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        persist-credentials: false
         fetch-depth: 0
 
     - name: Get tag
       id: get_tag
+      env:
+        INPUT_TAG: ${{ inputs.tag }}
       run: |
-        if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-          echo "tag=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
-        else
-          echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+        TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+        TAG="${TAG#refs/tags/}"
+        if [[ ! "$TAG" =~ ^v[A-Za-z0-9._+@-]+$ ]] || ! git check-ref-format "refs/tags/$TAG"; then
+          echo "::error::Invalid release tag"
+          exit 1
         fi
+        echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
     - name: Generate changelog
       id: changelog
+      env:
+        TAG: ${{ steps.get_tag.outputs.tag }}
       run: |
         if [ -f CHANGELOG.md ]; then
           echo "changelog<<EOF" >> $GITHUB_OUTPUT
-          sed -n "/^## \[${{ steps.get_tag.outputs.tag }}\]/,/^## \[/p" CHANGELOG.md | head -n -1 >> $GITHUB_OUTPUT
+          sed -n "/^## \[${TAG}\]/,/^## \[/p" CHANGELOG.md | head -n -1 >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
         else
-          echo "changelog=Release ${{ steps.get_tag.outputs.tag }}" >> $GITHUB_OUTPUT
+          echo "changelog=Release ${TAG}" >> $GITHUB_OUTPUT
         fi
 
     - name: Create Release
-      id: create_release
-      uses: actions/create-release@v1
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ steps.get_tag.outputs.tag }}
-        release_name: axectl ${{ steps.get_tag.outputs.tag }}
-        body: |
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ steps.get_tag.outputs.tag }}
+        PRERELEASE: ${{ contains(steps.get_tag.outputs.tag, '-') }}
+        NOTES: |
           ## axectl ${{ steps.get_tag.outputs.tag }}
           
           ${{ steps.changelog.outputs.changelog }}
@@ -77,8 +91,7 @@ jobs:
           ### Checksums
           
           See `checksums.txt` for SHA256 checksums of all binaries.
-        draft: false
-        prerelease: ${{ contains(steps.get_tag.outputs.tag, '-') }}
+      run: gh release create "$TAG" --target "$GITHUB_SHA" --title "axectl $TAG" --notes "$NOTES" --prerelease="$PRERELEASE"
 
   build-release:
     name: Build Release (${{ matrix.target }})
@@ -114,21 +127,15 @@ jobs:
     
     steps:
     - name: Checkout code
-      uses: actions/checkout@v6
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
+        toolchain: stable
         targets: ${{ matrix.target }}
-
-    - name: Cache cargo dependencies
-      uses: actions/cache@v5
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: release-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
 
     # Linux musl setup
     - name: Install musl tools (Linux)
@@ -173,44 +180,49 @@ jobs:
         cd ../../..
         certutil -hashfile ${{ matrix.name }} SHA256 >> checksums.txt
 
-    - name: Upload release asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Upload build artifacts
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }}
-        asset_path: ./${{ matrix.name }}
-        asset_name: ${{ matrix.name }}
-        asset_content_type: application/gzip
+        name: release-${{ matrix.target }}
+        path: |
+          ${{ matrix.name }}
+          checksums.txt
+        if-no-files-found: error
 
-    - name: Upload checksums
-      uses: actions/upload-artifact@v7
-      with:
-        name: checksums
-        path: checksums.txt
-
-  upload-checksums:
-    name: Upload Checksums
+  upload-assets:
+    name: Upload Release Assets
     needs: [create-release, build-release]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     
     steps:
-    - name: Download all checksums
-      uses: actions/download-artifact@v8
+    - name: Download build artifacts
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        name: checksums
+        pattern: release-*
+        path: dist
 
     - name: Combine checksums
-      run: |
-        cat checksums.txt > combined_checksums.txt
-        sort -u combined_checksums.txt > checksums.txt
+      run: cat dist/*/checksums.txt | sort -u > checksums.txt
 
-    - name: Upload checksums to release
-      uses: actions/upload-release-asset@v1
+    - name: Upload assets to release
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }}
-        asset_path: ./checksums.txt
-        asset_name: checksums.txt
-        asset_content_type: text/plain
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ needs.create-release.outputs.tag }}
+      run: |
+        # On a retry, upload only what is missing. Never replace a published file.
+        # First clear the empty assets that a failed upload can leave behind.
+        gh release view "$TAG" --json assets --jq '.assets[] | select(.state != "uploaded") | .apiUrl' > leftovers.txt
+        while read -r url; do gh api --method DELETE "$url"; done < leftovers.txt
+        gh release view "$TAG" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' > published.txt
+        for file in dist/*/axectl-* checksums.txt; do
+          name="${file##*/}"
+          if grep -Fxq -- "$name" published.txt; then
+            gh release download "$TAG" --pattern "$name" --dir published
+            cmp "$file" "published/$name"
+          else
+            gh release upload "$TAG" "$file"
+          fi
+        done
