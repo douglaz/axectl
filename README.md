@@ -28,10 +28,9 @@ Download pre-built static binaries from the [releases page](https://github.com/d
 **Linux users**: Download the musl static binary - it works on any Linux distribution without dependencies:
 ```bash
 # Download latest release (replace VERSION with actual version)
-curl -L -o axectl https://github.com/douglaz/axectl/releases/download/vVERSION/axectl-x86_64-linux-musl.tar.gz
-tar -xzf axectl-x86_64-linux-musl.tar.gz
-chmod +x axectl
-./axectl --help
+curl -LO https://github.com/douglaz/axectl/releases/download/vVERSION/axectl-linux-x86_64.tar.gz
+tar -xzf axectl-linux-x86_64.tar.gz
+./linux-x86_64/axectl --help
 ```
 
 **Benefits of static binaries:**
