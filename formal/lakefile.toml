@@ -1,0 +1,10 @@
+name = "axectl_formal"
+defaultTargets = ["AxectlFormal"]
+
+[leanOptions]
+warningAsError = true
+autoImplicit = false
+
+[[lean_lib]]
+name = "AxectlFormal"
+globs = ["AxectlFormal", "AxectlFormal.+"]
