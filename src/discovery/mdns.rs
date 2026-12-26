@@ -3,9 +3,42 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use crate::api::{AxeOsClient, Device, DeviceStatus, DeviceType};
+
+/// The one mDNS daemon of this process. A daemon is a thread with sockets of its own that dropping
+/// the handle does not stop, so discoveries share it and take turns.
+static DAEMON: Mutex<Option<ServiceDaemon>> = Mutex::const_new(None);
+
+/// A search for one service type, which ends when this is dropped, also if discovery is cancelled.
+struct Browse<'a> {
+    daemon: &'a ServiceDaemon,
+    service_name: &'a str,
+}
+
+impl<'a> Browse<'a> {
+    fn start(
+        daemon: &'a ServiceDaemon,
+        service_name: &'a str,
+    ) -> mdns_sd::Result<(Self, flume::Receiver<ServiceEvent>)> {
+        let receiver = daemon.browse(service_name)?;
+        let browse = Self {
+            daemon,
+            service_name,
+        };
+        Ok((browse, receiver))
+    }
+}
+
+impl Drop for Browse<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.daemon.stop_browse(self.service_name) {
+            tracing::debug!("Failed to stop mDNS search: {e}");
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MdnsDiscovery {
@@ -75,13 +108,26 @@ impl MdnsDiscovery {
     }
 
     async fn scan_mdns_services(&self) -> Result<Vec<MdnsDevice>> {
-        let mdns = ServiceDaemon::new().context("Failed to create mDNS daemon")?;
+        let mut slot = DAEMON.lock().await;
+        let mdns = match slot.take() {
+            Some(mdns) => mdns,
+            None => ServiceDaemon::new().context("Failed to create mDNS daemon")?,
+        };
+        let mdns = slot.insert(mdns).clone();
         let mut discovered_devices = Vec::new();
 
         for service_name in &self.service_names {
-            let receiver = mdns
-                .browse(service_name)
-                .context("Failed to browse mDNS service")?;
+            let (_browse, receiver) = match Browse::start(&mdns, service_name) {
+                Ok(started) => started,
+                Err(e) => {
+                    // The next discovery starts a new daemon in place of one that does not answer.
+                    if let Err(e) = mdns.shutdown() {
+                        tracing::debug!("Failed to shut down mDNS daemon: {e}");
+                    }
+                    *slot = None;
+                    return Err(e).context("Failed to browse mDNS service");
+                }
+            };
 
             // Use timeout to limit discovery time
             let discovery_result = timeout(
@@ -575,5 +621,29 @@ mod tests {
 
         // Should be detected by multiple criteria
         assert!(discovery.is_potential_axeos_device(&device));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_repeated_discovery_does_not_leave_daemons_behind() -> Result<()> {
+        let services = vec!["_test._tcp.local.".to_string()];
+        for _ in 0..3 {
+            discover_with_services(services.clone(), Duration::from_millis(50)).await?;
+            // One that is cancelled half-way must not leave anything behind either.
+            let _ = timeout(
+                Duration::from_millis(10),
+                discover_with_services(services.clone(), Duration::from_secs(5)),
+            )
+            .await;
+        }
+
+        let mut daemons = 0;
+        for task in std::fs::read_dir("/proc/self/task")? {
+            // Threads of other tests can end at any time.
+            let name = std::fs::read_to_string(task?.path().join("comm")).unwrap_or_default();
+            daemons += usize::from(name.trim() == "mDNS_daemon");
+        }
+        assert_eq!(daemons, 1);
+        Ok(())
     }
 }
