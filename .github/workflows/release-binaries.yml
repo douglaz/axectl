@@ -353,38 +353,66 @@ jobs:
         *This is an automated build from the master branch. For stable releases, see the Releases page.*
         EOF
 
-    # Everything is uploaded to a draft first, so the old release goes away only when
-    # the new one is complete.
+    # The public release stays up. Its files are replaced only after every new one is uploaded.
     - name: Publish release
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         GH_REPO: ${{ github.repository }}
         TAG: latest-master
-        DRAFT: latest-master-draft
       run: |
-        # A re-run of an old workflow run must not replace a newer build
-        status="$(gh api "repos/$GH_REPO/compare/$TAG...$GITHUB_SHA" --jq .status || true)"
-        if [ "$status" = "behind" ]; then
-          echo "::notice::$TAG already has a newer build"
-          exit 0
+        die() { echo "::error::$1"; exit 1; }
+
+        # Without an answer from GitHub, do not guess that there is no release
+        published="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+          --jq '.[] | select(.draft | not) | .tag_name')" || die "Cannot list the releases"
+
+        if ! grep -qxF -- "$TAG" <<< "$published"; then
+          # gh keeps the release a draft until every file is uploaded
+          gh release create "$TAG" release-files/* \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Latest Build (master)" \
+            --notes-file release-notes.md
+        else
+          # A re-run of an old workflow run must not replace a newer build
+          status="$(gh api "repos/$GH_REPO/compare/$TAG...$GITHUB_SHA" --jq .status)" \
+            || die "Cannot compare $GITHUB_SHA with $TAG"
+          case "$status" in
+            ahead|identical) ;;
+            *) die "Not published: $GITHUB_SHA is '$status' compared with $TAG" ;;
+          esac
+
+          # Upload under temporary names: --clobber deletes a file before it uploads the new
+          # one. Files that a failed run left under these names are replaced.
+          mkdir staged
+          for file in release-files/*; do
+            cp "$file" "staged/staged.${file##*/}"
+          done
+          gh release upload "$TAG" staged/* --clobber
+
+          assets="$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '.assets[] | "\(.name) \(.id)"')" \
+            || die "Cannot list the files of $TAG"
+          asset_id() { awk -v name="$1" '$1 == name { print $2 }' <<< "$assets"; }
+          # checksums.txt comes last, so that installed copies see the update when it is complete
+          for file in release-files/*; do
+            name="${file##*/}"
+            old="$(asset_id "$name")"
+            new="$(asset_id "staged.$name")"
+            [ -n "$new" ] || die "$name was not uploaded"
+            if [ -n "$old" ]; then
+              gh api --silent --method DELETE "repos/$GH_REPO/releases/assets/$old"
+            fi
+            gh api --silent --method PATCH "repos/$GH_REPO/releases/assets/$new" -f name="$name"
+          done
+
+          gh release edit "$TAG" \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Latest Build (master)" \
+            --notes-file release-notes.md
         fi
 
-        # Left behind if an earlier run failed
-        if gh release view "$DRAFT" >/dev/null 2>&1; then
-          gh release delete "$DRAFT" --yes
-        fi
-        gh release create "$DRAFT" release-files/* \
-          --draft \
-          --prerelease \
-          --target "$GITHUB_SHA" \
-          --title "Latest Build (master)" \
-          --notes-file release-notes.md
-
-        if gh release view "$TAG" >/dev/null 2>&1; then
-          gh release delete "$TAG" --yes
-        fi
-        # If the old tag stayed, GitHub would ignore --target and keep the old commit
-        if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
-          gh api --method DELETE "repos/$GH_REPO/git/refs/tags/$TAG"
-        fi
-        gh release edit "$DRAFT" --tag "$TAG" --target "$GITHUB_SHA" --prerelease --draft=false
+        # GitHub ignores --target when the tag exists. The tag moves last, so that a failed
+        # run can be run again.
+        gh api --silent --method PATCH "repos/$GH_REPO/git/refs/tags/$TAG" \
+          -f sha="$GITHUB_SHA" -F force=true

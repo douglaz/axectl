@@ -42,6 +42,9 @@ jobs:
     - name: Test axectl.sh
       run: bash tests/axectl_sh_test.sh
 
+    - name: Test the publish step of release-binaries.yml
+      run: bash tests/publish_step_test.sh
+
     - name: Install musl tools
       run: |
         sudo apt-get update
