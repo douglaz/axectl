@@ -216,10 +216,30 @@ pub async fn bulk(
         BulkAction::WifiScan { .. } => execute_wifi_scan(&target_devices, format, color).await,
         BulkAction::UpdateFirmware {
             firmware, parallel, ..
-        } => execute_update_firmware(&target_devices, &firmware, parallel, format, color).await,
+        } => {
+            execute_update(
+                Update::Firmware,
+                &target_devices,
+                &firmware,
+                parallel,
+                format,
+                color,
+            )
+            .await
+        }
         BulkAction::UpdateAxeOs {
             axeos, parallel, ..
-        } => execute_update_axeos(&target_devices, &axeos, parallel, format, color).await,
+        } => {
+            execute_update(
+                Update::AxeOs,
+                &target_devices,
+                &axeos,
+                parallel,
+                format,
+                color,
+            )
+            .await
+        }
         BulkAction::ShowConfig { .. } => execute_show_config(&target_devices, format, color).await,
         BulkAction::UpdateBitcoinAddress {
             bitcoin_address,
@@ -550,95 +570,30 @@ async fn execute_wifi_scan(devices: &[Device], format: OutputFormat, color: bool
     Ok(())
 }
 
-/// Execute firmware update on all target devices
-async fn execute_update_firmware(
-    devices: &[Device],
-    firmware: &str,
-    parallel: usize,
-    format: OutputFormat,
-    color: bool,
-) -> Result<()> {
-    if format == OutputFormat::Text {
-        print_info(
-            &format!(
-                "Updating firmware on {count} device(s) (max {parallel} parallel)...",
-                count = devices.len()
-            ),
-            color,
-        );
-    }
-
-    let mut results = Vec::new();
-
-    // Process in batches for parallel updates
-    for batch in devices.chunks(parallel) {
-        let mut batch_futures = Vec::new();
-
-        for device in batch {
-            let client = AxeOsClient::new(&device.ip_address)?;
-            let fw = firmware.to_string();
-            let name = device.name.clone();
-            let ip = device.ip_address.clone();
-
-            batch_futures.push(async move {
-                let result = client.update_firmware(&fw).await;
-                (name, ip, result)
-            });
-        }
-
-        let batch_results = join_all(batch_futures).await;
-
-        for (name, ip, result) in batch_results {
-            let message = command_error(result);
-            let success = message.is_none();
-
-            if format == OutputFormat::Text {
-                if success {
-                    print_success(&format!("✓ {name} firmware update started"), color);
-                } else {
-                    print_error(
-                        &format!("✗ {name} failed: {msg}", msg = message.as_ref().unwrap()),
-                        color,
-                    );
-                }
-            }
-
-            results.push(serde_json::json!({
-                "device": name,
-                "ip": ip,
-                "success": success,
-                "error": message
-            }));
-        }
-    }
-
-    if format == OutputFormat::Json {
-        let output = serde_json::json!({
-            "action": "update_firmware",
-            "firmware": firmware,
-            "total_devices": devices.len(),
-            "parallel": parallel,
-            "results": results,
-            "timestamp": chrono::Utc::now()
-        });
-        print_json(&output, true)?;
-    }
-
-    Ok(())
+/// What a bulk update replaces on the device.
+#[derive(Clone, Copy)]
+enum Update {
+    Firmware,
+    AxeOs,
 }
 
-/// Execute AxeOS update on all target devices
-async fn execute_update_axeos(
+/// Execute a firmware or AxeOS update on all target devices
+async fn execute_update(
+    update: Update,
     devices: &[Device],
-    axeos: &str,
+    url: &str,
     parallel: usize,
     format: OutputFormat,
     color: bool,
 ) -> Result<()> {
+    let (key, label) = match update {
+        Update::Firmware => ("firmware", "firmware"),
+        Update::AxeOs => ("axeos", "AxeOS"),
+    };
     if format == OutputFormat::Text {
         print_info(
             &format!(
-                "Updating AxeOS on {count} device(s) (max {parallel} parallel)...",
+                "Updating {label} on {count} device(s) (max {parallel} parallel)...",
                 count = devices.len()
             ),
             color,
@@ -653,12 +608,14 @@ async fn execute_update_axeos(
 
         for device in batch {
             let client = AxeOsClient::new(&device.ip_address)?;
-            let axe = axeos.to_string();
             let name = device.name.clone();
             let ip = device.ip_address.clone();
 
             batch_futures.push(async move {
-                let result = client.update_axeos(&axe).await;
+                let result = match update {
+                    Update::Firmware => client.update_firmware(url).await,
+                    Update::AxeOs => client.update_axeos(url).await,
+                };
                 (name, ip, result)
             });
         }
@@ -671,7 +628,7 @@ async fn execute_update_axeos(
 
             if format == OutputFormat::Text {
                 if success {
-                    print_success(&format!("✓ {name} AxeOS update started"), color);
+                    print_success(&format!("✓ {name} {label} update started"), color);
                 } else {
                     print_error(
                         &format!("✗ {name} failed: {msg}", msg = message.as_ref().unwrap()),
@@ -691,8 +648,8 @@ async fn execute_update_axeos(
 
     if format == OutputFormat::Json {
         let output = serde_json::json!({
-            "action": "update_axeos",
-            "axeos": axeos,
+            "action": format!("update_{key}"),
+            (key): url,
             "total_devices": devices.len(),
             "parallel": parallel,
             "results": results,

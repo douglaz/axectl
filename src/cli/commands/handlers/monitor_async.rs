@@ -289,13 +289,12 @@ async fn monitor_async_impl(
                     &cache,
                     cache_path,
                     &config,
-                    &tx,
                 ).await?;
             }
 
             Some(msg) = rx.recv() => {
                 if handle_monitor_message(&state, &config, msg).await {
-                    update_and_display(&state, &cache, cache_path, &config, &tx).await?;
+                    update_and_display(&state, &cache, cache_path, &config).await?;
                 }
             }
         }
@@ -420,7 +419,6 @@ async fn update_and_display(
     cache: &Arc<RwLock<DeviceCache>>,
     cache_path: &Path,
     config: &AsyncMonitorConfig<'_>,
-    _tx: &mpsc::Sender<MonitorMessage>,
 ) -> Result<()> {
     // Offline devices stay in the state and are polled every time, so one that fails a poll
     // is watched again as soon as it answers.
@@ -1008,7 +1006,6 @@ mod tests {
                 .insert(fake.address.clone(), test_device(&fake.address));
             let cache = Arc::new(RwLock::new(DeviceCache::new()));
             let dir = tempdir()?;
-            let (tx, _rx) = mpsc::channel(1);
             let config = alert_config(all);
             let messages = || async {
                 let state_guard = state.read().await;
@@ -1022,7 +1019,7 @@ mod tests {
 
             // Two failed polls report the outage once.
             for _ in 0..2 {
-                update_and_display(&state, &cache, dir.path(), &config, &tx).await?;
+                update_and_display(&state, &cache, dir.path(), &config).await?;
             }
             let failed = messages().await;
             assert_eq!(failed.len(), 1, "{failed:?}");
@@ -1035,7 +1032,7 @@ mod tests {
                 .send()
                 .await?
                 .error_for_status()?;
-            update_and_display(&state, &cache, dir.path(), &config, &tx).await?;
+            update_and_display(&state, &cache, dir.path(), &config).await?;
             let recovered = messages().await;
             assert_eq!(recovered.len(), 2, "{recovered:?}");
             assert!(recovered[1].contains("temperature alert"), "{recovered:?}");
