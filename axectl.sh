@@ -126,18 +126,26 @@ published_digest() {
     done < "$1"
 }
 
+# Whether $1 exists and has not changed for more than 10 minutes
+too_old() { [[ -n "$(find "$1" -prune -mmin +10 2>/dev/null)" ]]; }
+
 # Take the update lock without waiting. flock ends with the process that holds it.
 # macOS has no flock: there, a lock folder that is too old for a running update
 # (see the fetch limits) was left by a killed one.
 try_lock() {
+    local dir="${LOCK_FILE}.d"
     if command -v flock >/dev/null 2>&1; then
         flock -n 9
         return
     fi
-    if [[ -n "$(find "${LOCK_FILE}.d" -prune -mmin +10 2>/dev/null)" ]]; then
-        rmdir "${LOCK_FILE}.d" 2>/dev/null || true
+    ! too_old "${dir}.reclaim" || rmdir "${dir}.reclaim" 2>/dev/null || true
+    # One process at a time removes an old lock, and looks at its age again first:
+    # another one may have replaced the old lock with its own since the first look
+    if too_old "$dir" && mkdir "${dir}.reclaim" 2>/dev/null; then
+        ! too_old "$dir" || { mv "$dir" "${dir}.old.$$" && rm -rf "${dir}.old.$$"; } 2>/dev/null || true
+        rmdir "${dir}.reclaim" 2>/dev/null || true
     fi
-    mkdir "${LOCK_FILE}.d" 2>/dev/null
+    mkdir "$dir" 2>/dev/null
 }
 
 # Install the latest release, unless the installed binary came from the same archive.

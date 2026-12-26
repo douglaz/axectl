@@ -29,6 +29,8 @@ upload() {
     local file id
     for file; do
         [[ -f "$file" ]] || continue
+        [[ "$(grep -c "" "$S/uploaded")" != "${FAIL_AFTER_UPLOADS:-}" ]] || exit 1
+        echo "$file" >> "$S/uploaded"
         id=$(($(cat "$S/next_id") + 1)); echo "$id" > "$S/next_id"
         ! old=$(grep -lxF "${file##*/}" "$S"/assets/* 2>/dev/null) || rm $old
         { echo "${file##*/}"; cat "$file"; } > "$S/assets/$id"
@@ -79,7 +81,7 @@ with_release() {
     done
 }
 publish() {
-    rm -rf "${T:?}/work"; mkdir -p "$T/work/release-files"; : > "$S/log"
+    rm -rf "${T:?}/work"; mkdir -p "$T/work/release-files"; : > "$S/log"; : > "$S/uploaded"
     for name in $NAMES; do echo new > "$T/work/release-files/$name"; done
     status=0
     (cd "$T/work" && PATH="$T/stubs:$PATH" GH_REPO=o/r TAG=latest-master DRAFT=latest-master-draft \
@@ -119,8 +121,17 @@ done
 
 with_release old; FAIL="release upload"; publish
 check "keeps the old release when an upload fails" eval '[[ "$status" != 0 ]] && release_is old'
+staged_files() { grep -l '^staged\.' "$S"/assets/*; }
+with_release old; FAIL_AFTER_UPLOADS=3 publish
+check "uploads some files before the failure" test "$(grep -c "" "$S/uploaded")" == 3
+check "removes the staged files when an upload fails midway" eval '[[ "$status" != 0 ]] && release_is old'
+publish
+check "publishes when the failed upload is run again" published
+with_release old; FAIL_AFTER_UPLOADS=3 FAIL="--method DELETE" publish
+check "fails when the staged files cannot be removed" eval '[[ "$status" != 0 ]] && staged_files > /dev/null'
 with_release old; FAIL="-f name=axectl.sh"; publish
 check "reports a failed rename" test "$status" != 0
+check "removes the staged files when a rename fails" eval '! staged_files > /dev/null'
 FAIL=; publish
 check "completes the release when the failed run is run again" published
 

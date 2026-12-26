@@ -25,6 +25,12 @@ while (( $# )); do
 done
 file="$WWW/${url##*/}"
 echo "${url##*/}" >> "$LOG"
+# Only a process that holds the update lock downloads the checksums
+if [[ -n "${OVERLAPS:-}" && "$url" == */checksums.txt ]]; then
+    mkdir "$OVERLAPS.busy" 2>/dev/null || echo overlap >> "$OVERLAPS"
+    sleep 0.3
+    rmdir "$OVERLAPS.busy" 2>/dev/null
+fi
 [[ "$limit" =~ ^[1-9][0-9]*$ ]] || echo "no time limit" >> "$LOG"
 if [[ -f "$file" ]]; then
     cat "$file" > "$out"
@@ -49,6 +55,14 @@ cat > "$T/stubs/mv" <<STUB
 echo mv >> "\$LOG"
 "$(command -v mv)" "\$@" || exit
 [[ "\$(grep -cx mv "\$LOG")" != "\${KILL_AFTER_MV:-}" ]] || kill -9 "\$PPID"
+STUB
+# Another process replaces the old lock $REPLACE_LOCK right after its age was read
+cat > "$T/stubs/find" <<STUB
+#!/usr/bin/env bash
+"$(command -v find)" "\$@"
+if [[ "\$1" == "\${REPLACE_LOCK:-}" && ! -e "$T/replaced" ]]; then
+    touch "$T/replaced"; rmdir "\$1"; mkdir "\$1"
+fi
 STUB
 chmod +x "$T"/stubs/*
 # The commands that axectl.sh needs, without flock, as on macOS
@@ -170,12 +184,30 @@ check "runs the installed binary during another update, without flock" runs v6
 check "does not update during another update, without flock" not fetched checksums.txt
 touch -d '1 hour ago' "$T/bin/.axectl.lock.d"; run
 check "removes the lock of a killed update, without flock" runs v7
-check "releases the lock, without flock" not test -e "$T/bin/.axectl.lock.d"
+check "releases the lock, without flock" not compgen -G "$T/bin/.axectl.lock.d*"
+
+publish v8; make_check_due; mkdir "$T/bin/.axectl.lock.d"; touch -d '1 hour ago' "$T/bin/.axectl.lock.d"
+REPLACE_LOCK="$T/bin/.axectl.lock.d" run
+check "keeps a new lock that replaced the old one, without flock" test -d "$T/bin/.axectl.lock.d"
+check "does not update under the lock of another process, without flock" not fetched checksums.txt
+
+for round in 1 2 3; do
+    fresh_install_dir; mkdir -p "$T/bin/.axectl.lock.d" "$T/bin/.axectl.lock.d.reclaim"
+    touch -d '1 hour ago' "$T/bin/.axectl.lock.d" "$T/bin/.axectl.lock.d.reclaim"
+    for i in 1 2 3 4 5 6; do
+        (OVERLAPS="$T/overlaps" run; runs v8) & pids[i]=$!
+    done
+    ended=0
+    for pid in "${pids[@]}"; do wait "$pid" || ended=1; done
+    check "completes simultaneous runs that find an old lock ($round)" test "$ended" == 0
+    check "lets one of them update at a time ($round)" not test -e "$T/overlaps"
+    check "leaves no lock behind ($round)" not compgen -G "$T/bin/.axectl.lock.d*"
+done
 
 for TOOLS in "$PATH" "$T/no-flock"; do
     fresh_install_dir
     for i in 1 2 3 4; do
-        (run; runs v7) & pids[i]=$!
+        (run; runs v8) & pids[i]=$!
     done
     ended=0
     for pid in "${pids[@]}"; do wait "$pid" || ended=1; done

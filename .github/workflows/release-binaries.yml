@@ -383,7 +383,18 @@ jobs:
           esac
 
           # Upload under temporary names: --clobber deletes a file before it uploads the new
-          # one. Files that a failed run left under these names are replaced.
+          # one. A failed run removes its temporary files from the public release.
+          remove_staged() {
+            [ "$?" -ne 0 ] || return 0
+            ids="$(gh api "repos/$GH_REPO/releases/tags/$TAG" \
+              --jq '.assets[] | select(.name | startswith("staged.")) | .id')" \
+              || { echo "::warning::Cannot list the staged files of $TAG"; return 0; }
+            for id in $ids; do
+              gh api --silent --method DELETE "repos/$GH_REPO/releases/assets/$id" \
+                || echo "::warning::Cannot delete staged file $id"
+            done
+          }
+          trap remove_staged EXIT
           mkdir staged
           for file in release-files/*; do
             cp "$file" "staged/staged.${file##*/}"
@@ -393,7 +404,8 @@ jobs:
           assets="$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '.assets[] | "\(.name) \(.id)"')" \
             || die "Cannot list the files of $TAG"
           asset_id() { awk -v name="$1" '$1 == name { print $2 }' <<< "$assets"; }
-          # checksums.txt comes last, so that installed copies see the update when it is complete
+          # GitHub cannot replace several files in one step. checksums.txt comes last: until
+          # then a new archive does not match it, and axectl.sh refuses to install that archive.
           for file in release-files/*; do
             name="${file##*/}"
             old="$(asset_id "$name")"
