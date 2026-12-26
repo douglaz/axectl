@@ -10,9 +10,9 @@ updates:
       time: "06:00"
     open-pull-requests-limit: 10
     reviewers:
-      - "master"
+      - "douglaz"
     assignees:
-      - "master"
+      - "douglaz"
     commit-message:
       prefix: "cargo"
       include: "scope"
@@ -29,9 +29,9 @@ updates:
       time: "06:00"
     open-pull-requests-limit: 5
     reviewers:
-      - "master"
+      - "douglaz"
     assignees:
-      - "master"
+      - "douglaz"
     commit-message:
       prefix: "ci"
       include: "scope"

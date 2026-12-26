@@ -11,10 +11,21 @@ env:
 permissions:
   contents: read
 
+# One run at a time, so that an older build cannot finish last and replace a newer one.
+# A running publish is never cancelled; a newer push replaces a run that still waits.
+concurrency:
+  group: release-binaries-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
   build-linux:
     name: Build Linux Binaries
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,7 +51,7 @@ jobs:
     
     - name: Build x86_64 Linux
       run: |
-        nix develop -c cargo build --release
+        nix develop -c cargo build --locked --release
         mkdir -p artifacts/linux-x86_64
         cp target/x86_64-unknown-linux-musl/release/axectl artifacts/linux-x86_64/axectl
         chmod +x artifacts/linux-x86_64/axectl
@@ -67,9 +78,55 @@ jobs:
         path: artifacts/*.tar.gz
         retention-days: 90
 
+  # Same setup as release.yml: the Nix shell has only the x86_64 musl target
+  build-linux-arm64:
+    name: Build Linux ARM64 Binary
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      with:
+        toolchain: stable
+        targets: aarch64-unknown-linux-musl
+
+    - name: Install musl tools
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y musl-tools pkg-config
+
+    - name: Build ARM64 Linux
+      env:
+        CC_aarch64_unknown_linux_musl: musl-gcc
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      run: |
+        cargo build --locked --release --target aarch64-unknown-linux-musl
+        ./target/aarch64-unknown-linux-musl/release/axectl --version
+        mkdir -p artifacts/linux-aarch64
+        cp target/aarch64-unknown-linux-musl/release/axectl artifacts/linux-aarch64/axectl
+
+    - name: Create checksum and tarball
+      run: |
+        cd artifacts
+        (cd linux-aarch64 && sha256sum axectl > axectl.sha256)
+        tar czf axectl-linux-aarch64.tar.gz linux-aarch64
+
+    - name: Upload artifacts
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: axectl-linux-arm64-binaries
+        path: artifacts/*.tar.gz
+        retention-days: 90
+
   build-macos:
     name: Build macOS Binaries
     runs-on: macos-latest
+    timeout-minutes: 60
     
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,14 +152,14 @@ jobs:
     
     - name: Build x86_64 macOS
       run: |
-        cargo build --release --target x86_64-apple-darwin
+        cargo build --locked --release --target x86_64-apple-darwin
         mkdir -p artifacts/macos-x86_64
         cp target/x86_64-apple-darwin/release/axectl artifacts/macos-x86_64/axectl
         chmod +x artifacts/macos-x86_64/axectl
     
     - name: Build ARM64 macOS (Apple Silicon)
       run: |
-        cargo build --release --target aarch64-apple-darwin
+        cargo build --locked --release --target aarch64-apple-darwin
         mkdir -p artifacts/macos-aarch64
         cp target/aarch64-apple-darwin/release/axectl artifacts/macos-aarch64/axectl
         chmod +x artifacts/macos-aarch64/axectl
@@ -132,6 +189,7 @@ jobs:
   build-windows:
     name: Build Windows Binaries
     runs-on: windows-latest
+    timeout-minutes: 60
     
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -157,7 +215,7 @@ jobs:
     
     - name: Build x86_64 Windows
       run: |
-        cargo build --release --target x86_64-pc-windows-msvc
+        cargo build --locked --release --target x86_64-pc-windows-msvc
         New-Item -ItemType Directory -Force -Path artifacts/windows-x86_64
         Copy-Item target/x86_64-pc-windows-msvc/release/axectl.exe artifacts/windows-x86_64/axectl.exe
     
@@ -191,51 +249,46 @@ jobs:
     permissions:
       contents: write  # Publish the release
     name: Create GitHub Release
-    needs: [build-linux, build-macos, build-windows]
+    needs: [ci, build-linux, build-linux-arm64, build-macos, build-windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    
+      with:
+        persist-credentials: false
+
     - name: Download all artifacts
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        path: release-artifacts
-    
-    - name: Get short SHA
-      id: sha
-      run: echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-    
-    - name: Get date
-      id: date
-      run: echo "date=$(date +'%Y%m%d')" >> $GITHUB_OUTPUT
-    
-    - name: Prepare release files
+        pattern: axectl-*-binaries
+        path: release-files
+        merge-multiple: true
+
+    # axectl.sh reads checksums.txt: keep the name and the format
+    - name: Add the bootstrap script and checksums
       run: |
-        mkdir -p release-files
-        mv release-artifacts/axectl-linux-binaries/* release-files/
-        mv release-artifacts/axectl-macos-binaries/* release-files/
-        mv release-artifacts/axectl-windows-binaries/* release-files/
-        
-        # Add the bootstrap script
         cp axectl.sh release-files/
-        chmod +x release-files/axectl.sh
-        
-        ls -la release-files/
-    
+        cd release-files
+        sha256sum -- axectl* > checksums.txt
+        cat checksums.txt
+        # Five archives and axectl.sh
+        test "$(wc -l < checksums.txt)" -eq 6
+
     - name: Create release notes
       run: |
         cat > release-notes.md << EOF
         ## axectl Latest Build (master branch)
         
-        **Build Date:** $(date +'%Y-%m-%d %H:%M:%S UTC')
-        **Commit:** ${{ steps.sha.outputs.sha_short }}
+        **Build Date:** $(date -u +'%Y-%m-%d %H:%M:%S UTC')
+        **Commit:** ${GITHUB_SHA}
         
         ### Available Binaries
         
         #### Linux
-        - \`axectl-linux-x86_64.tar.gz\` - Static musl binary (works on all Linux distros)
+        - \`axectl-linux-x86_64.tar.gz\` - Static musl binary for x86_64
+        - \`axectl-linux-aarch64.tar.gz\` - Static musl binary for ARM64 (such as a Raspberry Pi with a 64-bit OS)
         
         #### macOS
         - \`axectl-macos-x86_64.tar.gz\` - Intel Mac binary
@@ -251,17 +304,20 @@ jobs:
         Download and use \`axectl.sh\` for automatic installation and updates:
         
         \`\`\`bash
-        curl -L https://github.com/douglaz/axectl/releases/download/latest-master/axectl.sh -o axectl.sh
+        curl -fL https://github.com/douglaz/axectl/releases/download/latest-master/axectl.sh -o axectl.sh
         chmod +x axectl.sh
         ./axectl.sh --help
         \`\`\`
         
         The bootstrap script will:
         - Automatically detect your platform
-        - Download the appropriate binary
+        - Download the appropriate binary and verify its SHA-256 checksum
         - Extract and install to \`~/.local/share/axectl/bin\`
-        - Check for updates periodically
+        - Check for a new build once a day
         - Use local builds when available (for development)
+        
+        If your \`axectl.sh\` is from before December 2026, download it again: older copies
+        never updated the installed binary and did not verify downloads.
         
         #### Manual Installation
         
@@ -272,14 +328,17 @@ jobs:
         
         ### Verify Checksums
         
-        Each archive contains a \`.sha256\` file with the binary's checksum.
+        \`checksums.txt\` has the SHA-256 checksum of every file above.
         
         \`\`\`bash
-        # Linux/macOS
-        sha256sum -c axectl.sha256
+        # Linux
+        sha256sum --check --ignore-missing checksums.txt
         
-        # Windows (PowerShell)
-        Get-FileHash axectl.exe -Algorithm SHA256
+        # macOS: compare the output with checksums.txt
+        shasum -a 256 axectl-macos-*.tar.gz
+        
+        # Windows (PowerShell): compare the output with checksums.txt
+        Get-FileHash axectl-windows-x86_64.zip -Algorithm SHA256
         \`\`\`
         
         ### Features
@@ -294,22 +353,38 @@ jobs:
         *This is an automated build from the master branch. For stable releases, see the Releases page.*
         EOF
     
-    - name: Delete existing latest release
+    # Everything is uploaded to a draft first, so the old release goes away only when
+    # the new one is complete.
+    - name: Publish release
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_REPO: ${{ github.repository }}
+        TAG: latest-master
+        DRAFT: latest-master-draft
       run: |
-        # Delete the release if it exists
-        gh release delete latest-master --yes 2>/dev/null || true
-        
-        # Delete the tag if it exists
-        git push --delete origin latest-master 2>/dev/null || true
-    
-    - name: Create new release
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        gh release create latest-master \
-          --title "Latest Build (master)" \
-          --notes-file release-notes.md \
+        # A re-run of an old workflow run must not replace a newer build
+        status="$(gh api "repos/$GH_REPO/compare/$TAG...$GITHUB_SHA" --jq .status || true)"
+        if [ "$status" = "behind" ]; then
+          echo "::notice::$TAG already has a newer build"
+          exit 0
+        fi
+
+        # Left behind if an earlier run failed
+        if gh release view "$DRAFT" >/dev/null 2>&1; then
+          gh release delete "$DRAFT" --yes
+        fi
+        gh release create "$DRAFT" release-files/* \
+          --draft \
           --prerelease \
-          release-files/*
+          --target "$GITHUB_SHA" \
+          --title "Latest Build (master)" \
+          --notes-file release-notes.md
+
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          gh release delete "$TAG" --yes
+        fi
+        # If the old tag stayed, GitHub would ignore --target and keep the old commit
+        if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+          gh api --method DELETE "repos/$GH_REPO/git/refs/tags/$TAG"
+        fi
+        gh release edit "$DRAFT" --tag "$TAG" --target "$GITHUB_SHA" --prerelease --draft=false

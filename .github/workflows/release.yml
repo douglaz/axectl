@@ -22,15 +22,16 @@ env:
 permissions:
   contents: read
 
-# Two runs for one tag must not publish at the same time.
+# Two runs for one tag must not publish at the same time. Only a test run may be cancelled.
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   prepare:
     name: Check Tag
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.get_tag.outputs.tag }}
       commit: ${{ steps.get_tag.outputs.commit }}
@@ -71,6 +72,7 @@ jobs:
     name: Build Release (${{ matrix.target }})
     needs: prepare
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       matrix:
         include:
@@ -131,7 +133,7 @@ jobs:
         } >> "$GITHUB_ENV"
 
     - name: Build release binary
-      run: cargo build --release --target ${{ matrix.target }}
+      run: cargo build --locked --release --target ${{ matrix.target }}
 
     - name: Test that the binary runs (Linux)
       if: contains(matrix.target, 'linux-musl')
@@ -166,6 +168,7 @@ jobs:
     name: Create Checksums
     needs: build-release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
     - name: Download build artifacts
@@ -195,6 +198,7 @@ jobs:
     needs: [prepare, checksums]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
 
@@ -248,7 +252,7 @@ jobs:
           nix run 'git+https://github.com/douglaz/axectl.git?ref=refs/tags/${{ needs.prepare.outputs.tag }}'
 
           # Using Cargo
-          cargo install --git https://github.com/douglaz/axectl.git --tag ${{ needs.prepare.outputs.tag }}
+          cargo install --locked --git https://github.com/douglaz/axectl.git --tag ${{ needs.prepare.outputs.tag }}
           ```
           
           ### Checksums

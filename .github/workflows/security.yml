@@ -8,6 +8,7 @@ on:
   schedule:
     # Run security audit weekly on Sundays at 6 AM UTC
     - cron: '0 6 * * 0'
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,6 +20,7 @@ jobs:
   security-audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     
     steps:
     - name: Checkout code
@@ -48,11 +50,14 @@ jobs:
     - name: Run cargo audit
       run: nix run nixpkgs#cargo-audit -- audit
 
+    # The report matters most when the audit above has failed
     - name: Run cargo audit (JSON output)
+      if: ${{ !cancelled() }}
       run: nix run nixpkgs#cargo-audit -- audit --json > audit-results.json
       continue-on-error: true
 
     - name: Upload audit results
+      if: ${{ !cancelled() }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: security-audit-results
@@ -62,6 +67,7 @@ jobs:
   supply-chain-security:
     name: Supply Chain Security
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     
     steps:
     - name: Checkout code
@@ -94,6 +100,7 @@ jobs:
   codeql-analysis:
     name: CodeQL Analysis
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       actions: read
       contents: read
@@ -105,19 +112,19 @@ jobs:
       with:
         persist-credentials: false
 
-    - name: Initialize CodeQL
-      uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
-      with:
-        languages: 'cpp'  # Rust is analyzed as C++
-        queries: security-and-quality
-
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: stable
+        # The default target in .cargo/config.toml
+        targets: x86_64-unknown-linux-musl
 
-    - name: Build for CodeQL
-      run: cargo build --release --target x86_64-unknown-linux-gnu
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      with:
+        languages: rust
+        build-mode: none
+        queries: security-and-quality
 
     - name: Perform CodeQL Analysis
       uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
