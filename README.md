@@ -35,14 +35,17 @@ installed binary and did not verify downloads. The script does not update itself
 ### Manual download
 
 The [releases page](https://github.com/douglaz/axectl/releases) has archives for Linux (static,
-x86_64 and ARM64), macOS (Intel and Apple Silicon) and Windows (x86_64). Verify an archive with
-the `checksums.txt` of the same release:
+x86_64 and ARM64), macOS (Intel and Apple Silicon) and Windows (x86_64). Download an archive and
+the `checksums.txt` of the same release. These commands unpack and run it only if its checksum
+matches:
 
 ```bash
-sha256sum --check --ignore-missing checksums.txt
-tar -xzf axectl-linux-x86_64.tar.gz
-./linux-x86_64/axectl --help
+grep ' axectl-linux-x86_64\.tar\.gz$' checksums.txt | sha256sum --check --strict - &&
+  tar -xzf axectl-linux-x86_64.tar.gz &&
+  ./linux-x86_64/axectl --help
 ```
+
+On macOS, use the macOS archive and folder names, and `shasum -a 256` in place of `sha256sum`.
 
 ### Nix
 
@@ -59,7 +62,13 @@ axectl monitor --temp-alert 75 --hashrate-alert 10 # watch continuously, with al
 ```
 
 `discover` uses mDNS and a network scan. Give it a range with `--network 192.168.1.0/24`. Found
-devices are kept in `~/.cache/axectl/devices`; change this with `--cache-dir`.
+devices are kept in the cache directory of your platform, or in the one you set with `--cache-dir`:
+
+| Platform | Default directory |
+|---|---|
+| Linux | `$XDG_CACHE_HOME/axectl/devices`, or `~/.cache/axectl/devices` if that is not set |
+| macOS | `~/Library/Caches/axectl/devices` |
+| Windows | `%LOCALAPPDATA%\axectl\devices` |
 
 ## Control one device
 
@@ -124,6 +133,7 @@ nix develop
 cargo build --release    # static binary in target/x86_64-unknown-linux-musl/release/
 cargo test
 bash tests/axectl_sh_test.sh
+bash tests/publish_step_test.sh
 ```
 
 Before you open a pull request, run `cargo fmt --all` and
