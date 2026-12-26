@@ -1,7 +1,9 @@
 use super::config_view::print_config;
 use super::write_report::{DeviceWrite, finish, summary_json};
+use crate::api::address::ensure_payout_address;
 use crate::api::{
-    AxeOsClient, Device, DeviceFilter, DeviceStatus, DeviceType, SettingsUpdate, WriteOutcome,
+    AxeOsClient, CommandResult, Device, DeviceFilter, DeviceStatus, DeviceType, SettingsUpdate,
+    WriteOutcome,
 };
 use crate::cache::DeviceCache;
 use crate::cli::commands::{BulkAction, OutputFormat};
@@ -132,6 +134,12 @@ pub async fn bulk(
             Some(SettingsUpdate::from_json_str(settings)?)
         }
         BulkAction::SetFanSpeed { speed, .. } => Some(SettingsUpdate::fan_speed(*speed)?),
+        BulkAction::UpdateBitcoinAddress {
+            bitcoin_address, ..
+        } => {
+            ensure_payout_address(bitcoin_address)?;
+            None
+        }
         _ => None,
     };
 
@@ -281,6 +289,14 @@ fn filter_devices(
     Ok(devices)
 }
 
+/// Why a command failed, if it did: it was not delivered, or the device refused it.
+fn command_error(result: Result<CommandResult>) -> Option<String> {
+    match result {
+        Ok(result) => (!result.success).then_some(result.message),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
 /// Execute restart on all target devices
 async fn execute_restart(devices: &[Device], format: OutputFormat, color: bool) -> Result<()> {
     if format == OutputFormat::Text {
@@ -294,10 +310,8 @@ async fn execute_restart(devices: &[Device], format: OutputFormat, color: bool) 
 
     for device in devices {
         let client = AxeOsClient::new(&device.ip_address)?;
-        let result = client.restart_system().await;
-
-        let success = result.is_ok();
-        let message = result.as_ref().err().map(|e| e.to_string());
+        let message = command_error(client.restart_system().await);
+        let success = message.is_none();
 
         if format == OutputFormat::Text {
             if success {
@@ -575,8 +589,8 @@ async fn execute_update_firmware(
         let batch_results = join_all(batch_futures).await;
 
         for (name, ip, result) in batch_results {
-            let success = result.is_ok();
-            let message = result.as_ref().err().map(|e| e.to_string());
+            let message = command_error(result);
+            let success = message.is_none();
 
             if format == OutputFormat::Text {
                 if success {
@@ -652,8 +666,8 @@ async fn execute_update_axeos(
         let batch_results = join_all(batch_futures).await;
 
         for (name, ip, result) in batch_results {
-            let success = result.is_ok();
-            let message = result.as_ref().err().map(|e| e.to_string());
+            let message = command_error(result);
+            let success = message.is_none();
 
             if format == OutputFormat::Text {
                 if success {
@@ -867,6 +881,8 @@ mod tests {
     use crate::api::fake_device::{FakeDevice, FakeFirmware, nerdqaxe_v1_0_info};
     use serde_json::json;
 
+    const PAYOUT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+
     fn save_cache(dir: &Path, devices: &[&FakeDevice]) -> Result<()> {
         let mut cache = DeviceCache::new();
         for (index, device) in devices.iter().enumerate() {
@@ -886,13 +902,50 @@ mod tests {
 
     fn update_bitcoin_address(devices: &[&FakeDevice], restart: bool) -> BulkAction {
         BulkAction::UpdateBitcoinAddress {
-            bitcoin_address: "bc1qnew".to_string(),
+            bitcoin_address: PAYOUT.to_string(),
             device_types: Vec::new(),
             ip_addresses: devices.iter().map(|d| d.address.clone()).collect(),
             all: false,
             force: true,
             restart,
         }
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_writes_fail_before_any_device_is_contacted() -> Result<()> {
+        let device = FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::NerdQaxeV1_0).await?;
+        let dir = tempfile::tempdir()?;
+        save_cache(dir.path(), &[&device])?;
+        let update_settings = |settings: &str| BulkAction::UpdateSettings {
+            settings: settings.to_string(),
+            device_types: Vec::new(),
+            ip_addresses: Vec::new(),
+            all: true,
+            force: true,
+            restart: false,
+        };
+        let mut actions = vec![
+            update_settings(r#"{"coreVoltage": 65535, "frequency": 600}"#),
+            update_settings(r#"{"coreVoltage": 1150, "frequency": 100000}"#),
+            update_settings(r#"{"overheat_temp": 9999}"#),
+            update_settings(r#"{"stratumURL": "", "stratumPort": 3333}"#),
+        ];
+        for address in ["", "bc1qnew"] {
+            let mut action = update_bitcoin_address(&[&device], false);
+            if let BulkAction::UpdateBitcoinAddress {
+                bitcoin_address, ..
+            } = &mut action
+            {
+                *bitcoin_address = address.to_string();
+            }
+            actions.push(action);
+        }
+        for action in actions {
+            let result = bulk(action, OutputFormat::Json, false, Some(dir.path())).await;
+            assert!(result.is_err());
+        }
+        assert!(device.patches()?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -934,7 +987,7 @@ mod tests {
 
         assert_eq!(
             device.patches()?,
-            vec![json!({"stratumUser": "bc1qnew.nerdqaxe12"})]
+            vec![json!({"stratumUser": format!("{PAYOUT}.nerdqaxe12")})]
         );
         assert_eq!(device.restarts()?, 0);
         Ok(())
@@ -957,7 +1010,10 @@ mod tests {
         .await;
 
         assert!(result.is_err());
-        assert_eq!(applies.info()?["stratumUser"], json!("bc1qnew.nerdqaxe12"));
+        assert_eq!(
+            applies.info()?["stratumUser"],
+            json!(format!("{PAYOUT}.nerdqaxe12"))
+        );
         assert_eq!(applies.restarts()?, 1);
         assert_eq!(ignores.restarts()?, 0);
         Ok(())

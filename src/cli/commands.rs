@@ -328,7 +328,7 @@ pub enum BulkAction {
         #[arg(long)]
         force: bool,
         /// Maximum parallel operations
-        #[arg(long, default_value = "5")]
+        #[arg(long, default_value = "5", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         parallel: usize,
     },
 
@@ -349,7 +349,7 @@ pub enum BulkAction {
         #[arg(long)]
         force: bool,
         /// Maximum parallel operations
-        #[arg(long, default_value = "5")]
+        #[arg(long, default_value = "5", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         parallel: usize,
     },
 

@@ -226,8 +226,15 @@ know, so `update-settings` only accepts the firmware's names, for example `strat
 `fallbackStratumUser`, `fallbackStratumPassword`, `ssid`, `wifiPass`, `hostname`, `frequency`
 (MHz), `coreVoltage` (mV), `fanspeed` (manual fan %) and `autofanspeed`. Older names such as
 `pool_url`, `poolurl`, `pooluser`, `frequencyvalue` or `voltagevalue` are refused with the
-name to use instead, and nothing is sent. On AxeOS 2.15 and later the pool keys are sent as
-that firmware's `pools` entries.
+name to use instead, and nothing is sent.
+
+Values that could damage a board or stop it mining are refused as well: `coreVoltage` outside
+900-1300 mV, `frequency` outside 50-1000 MHz, overheat limits outside 40-85 °C, fan target
+temperatures outside 35-75 °C, and a blank pool host, port or user. These limits are the same
+for every board, so a value axectl accepts can still be too high for yours. Set
+`fallbackStratumURL` to `""` to turn the fallback pool off.
+
+On AxeOS 2.15 and later the pool keys are sent as that firmware's `pools` entries.
 
 ### Bulk Operations
 
@@ -270,6 +277,7 @@ axectl bulk update-firmware http://example.com/firmware.bin --all --parallel 5 -
 # The update-bitcoin-address command follows mining pool conventions
 # It automatically appends the device hostname to your bitcoin address
 # This ensures each device has a unique worker identifier
+# The address checksum is verified first; a mistyped or empty address changes nothing
 
 # Example: Update all devices to a new bitcoin address
 axectl bulk update-bitcoin-address bc1qyouraddress --all --force

@@ -164,59 +164,14 @@ impl MdnsDiscovery {
         ip: &IpAddr,
         mdns_device: &MdnsDevice,
     ) -> Result<Option<Device>> {
-        let ip_str = ip.to_string();
-
         // Check if this looks like it could be an AxeOS device
         if !self.is_potential_axeos_device(mdns_device) {
             return Ok(None);
         }
 
-        // Try to connect to the device
+        let ip_str = ip.to_string();
         let client = AxeOsClient::with_timeout(&ip_str, Duration::from_secs(2))?;
-
-        // Quick health check
-        match timeout(Duration::from_secs(3), client.health_check()).await {
-            Ok(Ok(true)) => {
-                // Try to get detailed info
-                if let Ok(Ok(system_info)) =
-                    timeout(Duration::from_secs(3), client.get_system_info()).await
-                {
-                    let device_type = DeviceType::from(&system_info);
-
-                    let device = Device {
-                        name: system_info.hostname,
-                        ip_address: ip_str,
-                        device_type,
-                        serial_number: Some(system_info.mac_address),
-                        status: DeviceStatus::Online,
-                        discovered_at: chrono::Utc::now(),
-                        last_seen: chrono::Utc::now(),
-                        stats: None,
-                    };
-
-                    Ok(Some(device))
-                } else {
-                    // Health check passed but couldn't get system info
-                    // Still might be an AxeOS device
-                    let device = Device {
-                        name: mdns_device.hostname.clone(),
-                        ip_address: ip_str,
-                        device_type: DeviceType::Unknown,
-                        serial_number: None,
-                        status: DeviceStatus::Online,
-                        discovered_at: chrono::Utc::now(),
-                        last_seen: chrono::Utc::now(),
-                        stats: None,
-                    };
-
-                    Ok(Some(device))
-                }
-            }
-            _ => {
-                // Not reachable or not AxeOS
-                Ok(None)
-            }
-        }
+        Ok(identify_device(&client, ip_str, &mdns_device.hostname).await)
     }
 
     fn is_potential_axeos_device(&self, device: &MdnsDevice) -> bool {
@@ -263,6 +218,37 @@ impl MdnsDiscovery {
     }
 }
 
+/// Ask a responding device what it is. One that answers without usable system info may
+/// still be an AxeOS device, so it is kept under its mDNS name with an unknown type.
+async fn identify_device(
+    client: &AxeOsClient,
+    ip_address: String,
+    mdns_name: &str,
+) -> Option<Device> {
+    let probe_timeout = Duration::from_secs(3);
+    if !matches!(
+        timeout(probe_timeout, client.health_check()).await,
+        Ok(Ok(true))
+    ) {
+        return None;
+    }
+    let (name, device_type, serial_number) =
+        match timeout(probe_timeout, client.get_complete_device_info()).await {
+            Ok(Ok((info, device_type))) => (info.hostname, device_type, Some(info.mac_address)),
+            _ => (mdns_name.to_string(), DeviceType::Unknown, None),
+        };
+    Some(Device {
+        name,
+        ip_address,
+        device_type,
+        serial_number,
+        status: DeviceStatus::Online,
+        discovered_at: chrono::Utc::now(),
+        last_seen: chrono::Utc::now(),
+        stats: None,
+    })
+}
+
 /// Simple mDNS discovery function for quick use
 pub async fn discover_axeos_devices(timeout: Duration) -> Result<Vec<Device>> {
     let discovery = MdnsDiscovery::with_timeout(timeout);
@@ -282,6 +268,24 @@ pub async fn discover_with_services(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::fake_device::{FakeDevice, FakeFirmware, axeos_v2_15_info, nerdqaxe_v1_0_info};
+
+    #[tokio::test]
+    async fn test_nerdqaxe_is_not_identified_by_its_chip_alone() -> Result<()> {
+        // Both boards report a BM1370; only the NerdQAxe++ has four of them.
+        for (info, expected) in [
+            (nerdqaxe_v1_0_info(), DeviceType::NerdqaxePlus),
+            (axeos_v2_15_info(), DeviceType::BitaxeGamma),
+        ] {
+            let fake = FakeDevice::start(info, FakeFirmware::IgnoresEverything).await?;
+            let client = AxeOsClient::new(&fake.url)?;
+            let device = identify_device(&client, fake.address.clone(), "miner.local.")
+                .await
+                .context("the device answers")?;
+            assert_eq!(device.device_type, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_mdns_discovery_creation() {

@@ -155,14 +155,30 @@ const STRING_KEYS: &[&str] = &[
     "fallbackStratumPassword",
 ];
 
-/// Keys whose value must be a whole number, with the largest value the firmware stores.
-const INTEGER_KEYS: &[(&str, u64)] = &[
-    ("stratumPort", 65535),
-    ("fallbackStratumPort", 65535),
-    ("coreVoltage", 65535),
-    ("fanspeed", 100),
-    ("manualFanSpeed", 100),
+/// Keys, including fields of `fans` entries, whose value must be a whole number, with the
+/// smallest and largest value axectl sends. The voltage and temperature ranges leave room
+/// around the stock settings of the supported boards; they are not a tuning recommendation.
+const INTEGER_KEYS: &[(&str, u64, u64)] = &[
+    ("stratumPort", 1, 65535),
+    ("fallbackStratumPort", 1, 65535),
+    // mV
+    ("coreVoltage", 900, 1300),
+    // percent
+    ("fanspeed", 0, 100),
+    ("manualFanSpeed", 0, 100),
+    ("minFanSpeed", 0, 100),
+    ("manualSpeed", 0, 100),
+    // °C at which the firmware shuts the miner down
+    ("overheat_temp", 40, 85),
+    ("overheatTemp", 40, 85),
+    // °C the automatic fan control aims for
+    ("temptarget", 35, 75),
+    ("pidTargetTemp", 35, 75),
+    ("targetTemp", 35, 75),
 ];
+
+/// ASIC frequencies axectl sends, in MHz.
+const FREQUENCY_MHZ: std::ops::RangeInclusive<f64> = 50.0..=1000.0;
 
 /// Write-only keys: never shown in output and never present in `/api/system/info`.
 const SECRET_KEYS: &[&str] = &["wifiPass", "stratumPassword", "fallbackStratumPassword"];
@@ -243,6 +259,8 @@ impl SettingsUpdate {
         };
         ensure!(!object.is_empty(), "No settings given");
 
+        // An empty fallback URL turns the fallback pool off, so its other fields may be blank.
+        let clears_fallback = object.get("fallbackStratumURL") == Some(&json!(""));
         let mut problems = Vec::new();
         for (key, val) in object {
             if let Some((_, replacement)) = ALIASES.iter().find(|(alias, _)| alias == key) {
@@ -257,7 +275,13 @@ impl SettingsUpdate {
                 ));
                 continue;
             }
-            if let Some(problem) = check_value_type(key, val) {
+            if clears_fallback
+                && key.starts_with("fallbackStratum")
+                && (val == &json!("") || val == &json!(0))
+            {
+                continue;
+            }
+            if let Some(problem) = check_value(key, val) {
                 problems.push(problem);
             }
         }
@@ -456,11 +480,14 @@ fn pool_entry(info: &Value, index: u64, overrides: SettingsMap) -> Value {
     Value::Object(entry)
 }
 
-/// Problems with the keys of each object in a `pools` or `fans` array.
+/// Problems with the fields of each object in a `pools` or `fans` array.
 fn check_entries(key: &str, value: &Value) -> Option<String> {
     let Some(entries) = value.as_array() else {
         return Some(format!("'{key}' must be an array of objects"));
     };
+    if entries.is_empty() {
+        return Some(format!("'{key}' must have at least one entry"));
+    }
     let mut problems = Vec::new();
     for (position, entry) in entries.iter().enumerate() {
         let Some(fields) = entry.as_object() else {
@@ -476,15 +503,19 @@ fn check_entries(key: &str, value: &Value) -> Option<String> {
                 problems.push(format!(
                     "'{field}' in '{key}' entry {position} is not a field the firmware reads"
                 ));
-            } else if key == "fans" && field == "pid" {
+            } else if field == "pid" {
                 match field_value.as_object() {
-                    Some(pid) => problems.extend(
-                        pid.keys()
-                            .filter(|k| !FAN_PID_FIELDS.contains(&k.as_str()))
-                            .map(|k| format!("'{k}' in '{key}' entry {position} pid is not a field the firmware reads")),
-                    ),
+                    Some(pid) => problems.extend(pid.iter().filter_map(|(k, v)| {
+                        if FAN_PID_FIELDS.contains(&k.as_str()) {
+                            check_value(k, v).map(|p| format!("'{key}' entry {position} pid: {p}"))
+                        } else {
+                            Some(format!("'{k}' in '{key}' entry {position} pid is not a field the firmware reads"))
+                        }
+                    })),
                     None => problems.push(format!("'pid' in '{key}' entry {position} must be an object")),
                 }
+            } else if let Some(problem) = check_value(field, field_value) {
+                problems.push(format!("'{key}' entry {position}: {problem}"));
             }
         }
         if key == "pools" && fields.get("id").and_then(Value::as_u64).is_none() {
@@ -494,18 +525,45 @@ fn check_entries(key: &str, value: &Value) -> Option<String> {
     (!problems.is_empty()).then(|| problems.join("; "))
 }
 
-fn check_value_type(key: &str, value: &Value) -> Option<String> {
+/// Why axectl will not send this value: a type the firmware does not read, or a value that
+/// could damage the board, switch off its thermal protection or leave it without a pool.
+fn check_value(key: &str, value: &Value) -> Option<String> {
     if STRING_KEYS.contains(&key) && !value.is_string() {
         return Some(format!("'{key}' must be a string"));
     }
-    if let Some((_, max)) = INTEGER_KEYS.iter().find(|(k, _)| *k == key) {
-        let ok = value.as_u64().is_some_and(|v| v <= *max);
+    if let Some((_, min, max)) = INTEGER_KEYS.iter().find(|(k, ..)| *k == key) {
+        let ok = value.as_u64().is_some_and(|v| (*min..=*max).contains(&v));
         if !ok {
-            return Some(format!("'{key}' must be a whole number from 0 to {max}"));
+            return Some(format!(
+                "'{key}' must be a whole number from {min} to {max}"
+            ));
         }
     }
-    if key == "frequency" && !value.as_f64().is_some_and(|f| f > 0.0) {
-        return Some("'frequency' must be a number of MHz above 0".to_string());
+    if key == "frequency" && !value.as_f64().is_some_and(|f| FREQUENCY_MHZ.contains(&f)) {
+        return Some(format!(
+            "'frequency' must be a number of MHz from {min} to {max}",
+            min = FREQUENCY_MHZ.start(),
+            max = FREQUENCY_MHZ.end()
+        ));
+    }
+    if key == "overheat_mode" && !(value.is_boolean() || value.as_u64().is_some_and(|v| v <= 1)) {
+        return Some("'overheat_mode' must be true/false, 0 or 1".to_string());
+    }
+    // A negative gain would slow the fan as the chip heats up.
+    if matches!(key, "pidP" | "pidI" | "pidD" | "p" | "i" | "d")
+        && !value.as_f64().is_some_and(|gain| gain >= 0.0)
+    {
+        return Some(format!("'{key}' must be a number, 0 or above"));
+    }
+    if matches!(key, "stratumURL" | "fallbackStratumURL")
+        && !value.as_str().is_some_and(is_pool_url)
+    {
+        return Some(format!("'{key}' must name a pool host"));
+    }
+    if matches!(key, "stratumUser" | "fallbackStratumUser")
+        && !value.as_str().is_some_and(is_pool_user)
+    {
+        return Some(format!("'{key}' must be a pool user name"));
     }
     if key == "autofanspeed" && !(value.is_boolean() || value.as_u64().is_some_and(|v| v <= 2)) {
         return Some("'autofanspeed' must be true/false or 0, 1 or 2".to_string());
@@ -514,6 +572,17 @@ fn check_value_type(key: &str, value: &Value) -> Option<String> {
         return check_entries(key, value);
     }
     None
+}
+
+/// A host, with or without a scheme and port.
+fn is_pool_url(url: &str) -> bool {
+    let host = url.split_once("://").map_or(url, |(_, rest)| rest);
+    !host.is_empty() && !host.starts_with([':', '/']) && !url.contains(char::is_whitespace)
+}
+
+/// Not blank, and not the `.worker` that an empty address leaves.
+fn is_pool_user(user: &str) -> bool {
+    !user.is_empty() && !user.starts_with('.') && !user.contains(char::is_whitespace)
 }
 
 fn is_pool_key(key: &str) -> bool {
@@ -975,6 +1044,75 @@ mod tests {
         ] {
             assert!(SettingsUpdate::from_json_str(input).is_err(), "{input}");
         }
+    }
+
+    #[test]
+    fn test_refuses_values_that_could_damage_the_board() -> Result<()> {
+        for input in [
+            r#"{"coreVoltage": 65535}"#,
+            r#"{"coreVoltage": 1301}"#,
+            r#"{"coreVoltage": 0}"#,
+            r#"{"frequency": 100000}"#,
+            r#"{"frequency": 1000.5}"#,
+            r#"{"frequency": 1}"#,
+            r#"{"overheat_temp": 9999}"#,
+            r#"{"overheat_temp": 0}"#,
+            r#"{"overheat_temp": "off"}"#,
+            r#"{"overheat_mode": 5}"#,
+            r#"{"temptarget": 200}"#,
+            r#"{"pidTargetTemp": 86}"#,
+            r#"{"pidP": -1}"#,
+            r#"{"minFanSpeed": 101}"#,
+            r#"{"fans": []}"#,
+            r#"{"fans": [{"overheatTemp": 9999, "manualSpeed": 0}]}"#,
+            r#"{"fans": [{"overheatTemp": 70}, {"manualSpeed": 101}]}"#,
+            r#"{"fans": [{"pid": {"targetTemp": 120}}]}"#,
+            r#"{"fans": [{"pid": {"p": -0.5}}]}"#,
+        ] {
+            assert!(SettingsUpdate::from_json_str(input).is_err(), "{input}");
+        }
+        for input in [
+            r#"{"coreVoltage": 900, "frequency": 50}"#,
+            r#"{"coreVoltage": 1300, "frequency": 1000}"#,
+            r#"{"overheat_temp": 85, "pidTargetTemp": 55, "pidP": 6, "pidI": 0.1}"#,
+            r#"{"overheat_mode": 0, "temptarget": 60, "minFanSpeed": 25}"#,
+            r#"{"fans": [{"overheatTemp": 70, "manualSpeed": 80,
+                "pid": {"targetTemp": 55, "p": 6, "i": 0.1, "d": 10}}]}"#,
+        ] {
+            SettingsUpdate::from_json_str(input).with_context(|| input.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_refuses_settings_that_leave_no_working_pool() -> Result<()> {
+        for input in [
+            r#"{"stratumURL": ""}"#,
+            r#"{"stratumURL": "stratum+tcp://"}"#,
+            r#"{"stratumURL": ":3333"}"#,
+            r#"{"stratumURL": "pool example.com"}"#,
+            r#"{"stratumPort": 0}"#,
+            r#"{"stratumUser": ""}"#,
+            r#"{"stratumUser": " "}"#,
+            r#"{"stratumUser": ".miner"}"#,
+            r#"{"pools": []}"#,
+            r#"{"pools": [{"id": 0, "stratumURL": ""}]}"#,
+            r#"{"pools": [{"id": 0, "stratumPort": 0}]}"#,
+            r#"{"pools": [{"id": 0, "stratumUser": ""}]}"#,
+            r#"{"fallbackStratumPort": 0}"#,
+            r#"{"fallbackStratumURL": "", "stratumUser": ""}"#,
+        ] {
+            assert!(SettingsUpdate::from_json_str(input).is_err(), "{input}");
+        }
+        // Turning the fallback pool off is a complete change, not a broken pool.
+        for input in [
+            r#"{"fallbackStratumURL": ""}"#,
+            r#"{"fallbackStratumURL": "", "fallbackStratumPort": 0, "fallbackStratumUser": ""}"#,
+            r#"{"stratumURL": "stratum+tcp://pool.example.com:3333", "stratumPort": 3333}"#,
+        ] {
+            SettingsUpdate::from_json_str(input).with_context(|| input.to_string())?;
+        }
+        Ok(())
     }
 
     #[test]

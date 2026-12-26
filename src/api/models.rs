@@ -151,16 +151,20 @@ impl FromStr for DeviceFilter {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
+        // Accept every spelling axectl prints: "bitaxe_gamma" (JSON), "Bitaxe Gamma" (tables).
+        let name = s.to_lowercase().replace(['_', ' '], "-");
+        match name.as_str() {
             "all" => Ok(DeviceFilter::All),
             "bitaxe" => Ok(DeviceFilter::AnyBitaxe),
-            "nerdqaxe" => Ok(DeviceFilter::AnyNerdQaxe),
-            _ => {
-                // Try to parse as specific device type
-                DeviceType::from_str(s)
-                    .map(DeviceFilter::Specific)
-                    .map_err(|e| e.to_string())
-            }
+            "nerdqaxe" | "nerdqaxe++" => Ok(DeviceFilter::AnyNerdQaxe),
+            _ => DeviceType::from_str(&name)
+                .map(DeviceFilter::Specific)
+                .map_err(|_| {
+                    format!(
+                        "unknown device type '{s}'; use all, bitaxe, nerdqaxe, {types}",
+                        types = DeviceType::VARIANTS.join(", ")
+                    )
+                }),
         }
     }
 }
@@ -451,18 +455,6 @@ pub struct WifiNetwork {
 }
 
 // Helper functions for conversions
-
-impl From<&SystemInfoResponse> for DeviceType {
-    fn from(info: &SystemInfoResponse) -> Self {
-        match info.asic_model.to_lowercase().as_str() {
-            s if s.contains("bm1366") => DeviceType::BitaxeUltra,
-            s if s.contains("bm1368") => DeviceType::BitaxeMax,
-            s if s.contains("bm1370") => DeviceType::BitaxeGamma,
-            s if s.contains("s21") || s.contains("nerdqaxe") => DeviceType::NerdqaxePlus,
-            _ => DeviceType::Unknown,
-        }
-    }
-}
 
 impl DeviceStats {
     pub fn from_api_responses(info: &SystemInfoResponse, stats: &SystemStatsResponse) -> Self {
@@ -886,33 +878,6 @@ mod tests {
     }
 
     #[test]
-    fn test_device_type_conversion_bitaxe() {
-        let system_info = SystemInfoResponse {
-            asic_model: "BM1368".to_string(),
-            board_version: "204".to_string(),
-            firmware_version: "2.0.0".to_string(),
-            mac_address: "AA:BB:CC:DD:EE:FF".to_string(),
-            hostname: "bitaxe-test".to_string(),
-            wifi_ssid: None,
-            wifi_status: None,
-            wifi_rssi: None,
-            pool_url: "stratum+tcp://test.pool.com".to_string(),
-            pool_port: 4334,
-            pool_user: "bc1qtest123".to_string(),
-            frequency: 485,
-            voltage: 1200.0,
-            fanspeed: 75,
-            temp: 65.5,
-            power: 15.8,
-            running_time: 3600,
-            ..Default::default()
-        };
-
-        let device_type = DeviceType::from(&system_info);
-        assert!(matches!(device_type, DeviceType::BitaxeMax));
-    }
-
-    #[test]
     fn test_device_stats_from_api_responses() {
         let system_info = SystemInfoResponse {
             asic_model: "BM1368".to_string(),
@@ -1118,6 +1083,28 @@ mod tests {
         );
         assert_eq!(DeviceType::from_cli_name("bitaxe"), None); // Ambiguous
         assert_eq!(DeviceType::from_cli_name("invalid"), None);
+    }
+
+    #[test]
+    fn test_device_filter_parses_every_printed_type_name() -> Result<()> {
+        for device_type in DeviceType::all_types() {
+            let json_name = serde_json::to_value(device_type)?;
+            for name in [
+                json_name.as_str().unwrap_or_default(),
+                device_type.as_str(),
+                device_type.cli_name(),
+                &device_type.to_string(),
+            ] {
+                let filter = DeviceFilter::from_str(name).map_err(anyhow::Error::msg)?;
+                for other in DeviceType::all_types() {
+                    assert_eq!(filter.matches(other), other == device_type, "{name}");
+                }
+            }
+        }
+        for name in ["", "gamma", "bitaxe-gama", "bitaxe-gamma,nerdqaxe"] {
+            assert!(DeviceFilter::from_str(name).is_err(), "'{name}'");
+        }
+        Ok(())
     }
 
     #[test]

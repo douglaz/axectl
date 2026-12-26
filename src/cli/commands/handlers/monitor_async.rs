@@ -7,7 +7,7 @@ use crate::output::{
     print_json, print_success, print_warning,
 };
 use alphanumeric_sort::compare_str;
-use anyhow::{Context, Result};
+use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -422,24 +422,40 @@ async fn update_and_display(
     config: &AsyncMonitorConfig<'_>,
     _tx: &mpsc::Sender<MonitorMessage>,
 ) -> Result<()> {
-    // Get current devices based on filter
-    let devices: Vec<Device> = {
-        let state_guard = state.read().await;
-        let mut devices: Vec<_> = state_guard.devices.values().cloned().collect();
+    // Offline devices stay in the state and are polled every time, so one that fails a poll
+    // is watched again as soon as it answers.
+    let watched: Vec<Device> = state
+        .read()
+        .await
+        .devices
+        .values()
+        .filter(|d| {
+            config
+                .type_filter
+                .as_ref()
+                .is_none_or(|filter| filter.0.matches(d.device_type))
+        })
+        .cloned()
+        .collect();
 
-        // Apply filters
-        if let Some(ref filter_arg) = config.type_filter {
-            devices.retain(|d| filter_arg.0.matches(d.device_type));
-        }
-
-        if !config.all {
-            devices.retain(|d| d.status == DeviceStatus::Online);
-        }
-
-        devices
+    let alerts = if config.no_stats {
+        Vec::new()
+    } else {
+        poll_devices(state, cache, cache_path, config, &watched).await
     };
 
-    if devices.is_empty() {
+    // Show the devices as the poll left them.
+    let devices: Vec<Device> = {
+        let state_guard = state.read().await;
+        watched
+            .iter()
+            .filter_map(|d| state_guard.devices.get(&d.ip_address))
+            .filter(|d| config.all || d.status == DeviceStatus::Online)
+            .cloned()
+            .collect()
+    };
+
+    if devices.is_empty() && alerts.is_empty() {
         if matches!(config.format, OutputFormat::Text) {
             if let Some(ref type_filter) = config.type_filter {
                 print_warning(&format!("No {type_filter} devices found"), config.color);
@@ -461,146 +477,103 @@ async fn update_and_display(
         return Ok(());
     }
 
-    // Collect stats asynchronously if not in no-stats mode
-    let mut device_stats = Vec::new();
+    display_results(state, cache, &devices, &alerts, config).await
+}
+
+/// Read each device's statistics, update the state and cache, and return the new alerts.
+async fn poll_devices(
+    state: &Arc<RwLock<MonitorState>>,
+    cache: &Arc<RwLock<DeviceCache>>,
+    cache_path: &Path,
+    config: &AsyncMonitorConfig<'_>,
+    devices: &[Device],
+) -> Vec<Alert> {
+    let results = join_all(devices.iter().map(|device| async move {
+        // An unreachable device fails sooner, at the client's connect timeout.
+        let result = timeout(Duration::from_secs(60), collect_device_stats(device))
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("timeout")));
+        (&device.ip_address, result)
+    }))
+    .await;
+
     let mut alerts = Vec::new();
+    let mut state_guard = state.write().await;
+    let mut cache_guard = cache.write().await;
+    let MonitorState {
+        devices,
+        previous_hashrates,
+        ..
+    } = &mut *state_guard;
 
-    if !config.no_stats {
-        // Create futures for all device stats collection
-        let stats_futures: Vec<_> = devices
-            .iter()
-            .filter(|d| d.status == DeviceStatus::Online)
-            .map(|device| {
-                let device_clone = device.clone();
-                async move {
-                    let result =
-                        timeout(Duration::from_secs(60), collect_device_stats(&device_clone)).await;
-
-                    (device_clone.ip_address.clone(), result)
+    for (ip, result) in results {
+        let Some(device) = devices.get_mut(ip) else {
+            continue;
+        };
+        let mut alert = |message: String| {
+            alerts.push(Alert {
+                timestamp: Utc::now(),
+                message,
+                device_ip: ip.clone(),
+            });
+        };
+        match result {
+            Ok(stats) => {
+                if let Some(threshold) = config.temp_alert
+                    && stats.temperature_celsius > threshold
+                {
+                    alert(format!(
+                        "🌡️ {name} temperature alert: {temp:.1}°C > {threshold:.1}°C",
+                        name = device.name,
+                        temp = stats.temperature_celsius,
+                    ));
                 }
-            })
-            .collect();
 
-        // Execute all stats collection in parallel
-        let results = join_all(stats_futures).await;
-
-        // Process results and update state
-        let mut state_guard = state.write().await;
-        let mut cache_guard = cache.write().await;
-
-        for (ip, result) in results {
-            match result {
-                Ok(Ok(stats)) => {
-                    // Check for alerts
-                    if let Some(temp_threshold) = config.temp_alert
-                        && stats.temperature_celsius > temp_threshold
-                        && let Some(device) = state_guard.devices.get(&ip)
-                    {
-                        alerts.push(Alert {
-                            timestamp: Utc::now(),
-                            message: format!(
-                                "🌡️ {name} temperature alert: {temp:.1}°C > {threshold:.1}°C",
-                                name = device.name,
-                                temp = stats.temperature_celsius,
-                                threshold = temp_threshold
-                            ),
-                            device_ip: ip.clone(),
-                        });
+                if let Some(threshold) = config.hashrate_alert
+                    && let Some(previous) =
+                        previous_hashrates.insert(ip.clone(), stats.hashrate_mhs)
+                {
+                    let drop = ((previous - stats.hashrate_mhs) / previous) * 100.0;
+                    if drop > threshold {
+                        alert(format!(
+                            "📉 {name} hashrate drop: {drop:.1}% ({prev} -> {curr})",
+                            name = device.name,
+                            prev = format_hashrate(previous),
+                            curr = format_hashrate(stats.hashrate_mhs)
+                        ));
                     }
-
-                    if let Some(hashrate_threshold) = config.hashrate_alert {
-                        if let Some(previous_hashrate) = state_guard.previous_hashrates.get(&ip) {
-                            let drop_percent = ((previous_hashrate - stats.hashrate_mhs)
-                                / previous_hashrate)
-                                * 100.0;
-                            if drop_percent > hashrate_threshold
-                                && let Some(device) = state_guard.devices.get(&ip)
-                            {
-                                alerts.push(Alert {
-                                    timestamp: Utc::now(),
-                                    message: format!(
-                                        "📉 {name} hashrate drop: {drop:.1}% ({prev} -> {curr})",
-                                        name = device.name,
-                                        drop = drop_percent,
-                                        prev = format_hashrate(*previous_hashrate),
-                                        curr = format_hashrate(stats.hashrate_mhs)
-                                    ),
-                                    device_ip: ip.clone(),
-                                });
-                            }
-                        }
-                        state_guard
-                            .previous_hashrates
-                            .insert(ip.clone(), stats.hashrate_mhs);
-                    }
-
-                    // Update device with stats
-                    if let Some(device) = state_guard.devices.get_mut(&ip) {
-                        device.stats = Some(stats.clone());
-                        device.status = DeviceStatus::Online;
-                        device.last_seen = Utc::now();
-                    }
-
-                    // Update cache
-                    cache_guard.update_device_stats(&ip, stats.clone());
-                    device_stats.push(Some(stats));
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!("Failed to collect stats from {ip}: {e}");
 
-                    // Mark device as offline
-                    if let Some(device) = state_guard.devices.get_mut(&ip) {
-                        device.status = DeviceStatus::Offline;
-                        alerts.push(Alert {
-                            timestamp: Utc::now(),
-                            message: format!("🔌 {name} went offline", name = device.name),
-                            device_ip: ip.clone(),
-                        });
-                    }
-
-                    cache_guard.mark_device_probed(&ip, false);
-                    device_stats.push(None);
-                }
-                Err(_) => {
-                    tracing::warn!("Failed to collect stats from {ip} (timeout)");
-
-                    // Mark device as offline
-                    if let Some(device) = state_guard.devices.get_mut(&ip) {
-                        device.status = DeviceStatus::Offline;
-                        alerts.push(Alert {
-                            timestamp: Utc::now(),
-                            message: format!("🔌 {name} went offline", name = device.name),
-                            device_ip: ip.clone(),
-                        });
-                    }
-
-                    cache_guard.mark_device_probed(&ip, false);
-                    device_stats.push(None);
-                }
+                cache_guard.update_device_stats(ip, stats.clone());
+                device.stats = Some(stats);
+                device.status = DeviceStatus::Online;
+                device.last_seen = Utc::now();
             }
-        }
-
-        // Add alerts to state
-        state_guard.alerts.extend(alerts.clone());
-        state_guard.alert_count += alerts.len();
-
-        // Save cache
-        if let Err(e) = cache_guard.save(cache_path) {
-            tracing::warn!("Failed to save cache: {e}");
+            Err(e) => {
+                tracing::warn!("Failed to collect stats from {ip}: {e}");
+                if device.status == DeviceStatus::Online {
+                    alert(format!("🔌 {name} went offline", name = device.name));
+                }
+                device.status = DeviceStatus::Offline;
+                device.stats = None;
+                cache_guard.mark_device_probed(ip, false);
+            }
         }
     }
 
-    // Display results
-    display_results(state, cache, &devices, &device_stats, &alerts, config).await?;
+    state_guard.alerts.extend(alerts.clone());
+    state_guard.alert_count += alerts.len();
 
-    Ok(())
+    if let Err(e) = cache_guard.save(cache_path) {
+        tracing::warn!("Failed to save cache: {e}");
+    }
+    alerts
 }
 
 async fn display_results(
     state: &Arc<RwLock<MonitorState>>,
     cache: &Arc<RwLock<DeviceCache>>,
     devices: &[Device],
-    device_stats: &[Option<DeviceStats>],
     alerts: &[Alert],
     config: &AsyncMonitorConfig<'_>,
 ) -> Result<()> {
@@ -608,34 +581,6 @@ async fn display_results(
 
     match config.format {
         OutputFormat::Json => {
-            let devices_with_stats: Vec<serde_json::Value> = if config.no_stats {
-                let mut serialized_devices = Vec::new();
-                for d in devices.iter() {
-                    let value = serde_json::to_value(d).with_context(|| {
-                        format!("Failed to serialize device {name}", name = d.name)
-                    })?;
-                    serialized_devices.push(value);
-                }
-                serialized_devices
-            } else {
-                let mut serialized_devices = Vec::new();
-                for (device, stats) in devices.iter().zip(device_stats.iter()) {
-                    let mut device_json = serde_json::to_value(device).with_context(|| {
-                        format!("Failed to serialize device {name}", name = device.name)
-                    })?;
-                    if let Some(stats) = stats {
-                        device_json["stats"] = serde_json::to_value(stats).with_context(|| {
-                            format!(
-                                "Failed to serialize stats for device {name}",
-                                name = device.name
-                            )
-                        })?;
-                    }
-                    serialized_devices.push(device_json);
-                }
-                serialized_devices
-            };
-
             // Calculate swarm summary
             let online_devices: Vec<_> = devices
                 .iter()
@@ -686,7 +631,7 @@ async fn display_results(
             };
 
             let mut output = serde_json::json!({
-                "devices": devices_with_stats,
+                "devices": devices,
                 "summary": swarm_summary,
                 "timestamp": chrono::Utc::now(),
                 "discovery_active": state_guard.discovery_active,
@@ -911,6 +856,7 @@ fn format_last_seen(last_seen: DateTime<Utc>) -> String {
 mod tests {
     use super::*;
     use crate::api::DeviceType;
+    use crate::api::fake_device::{FakeDevice, FakeFirmware, nerdqaxe_v1_0_info};
     use tempfile::tempdir;
 
     fn test_device(ip_address: &str) -> Device {
@@ -1022,5 +968,83 @@ mod tests {
         assert!(refresh_requested);
         let state_guard = state.read().await;
         assert!(state_guard.devices.contains_key("192.168.1.11"));
+    }
+
+    fn alert_config(all: bool) -> AsyncMonitorConfig<'static> {
+        AsyncMonitorConfig {
+            interval: 1,
+            temp_alert: Some(50.0),
+            hashrate_alert: None,
+            type_filter: None,
+            type_summary: false,
+            format: OutputFormat::Json,
+            color: false,
+            cache_dir: None,
+            all,
+            no_stats: false,
+            discover: false,
+            discover_interval: 60,
+            network: None,
+            no_mdns: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn temperature_alerts_resume_after_a_failed_poll() -> Result<()> {
+        let hot = nerdqaxe_v1_0_info(); // reports 53.7 °C
+        let mut broken = hot.clone();
+        broken["temp"] = serde_json::Value::Null;
+        for all in [false, true] {
+            let fake = FakeDevice::start(
+                broken.clone(),
+                FakeFirmware::Clamps("", serde_json::Value::Null),
+            )
+            .await?;
+            let state = test_state();
+            state
+                .write()
+                .await
+                .devices
+                .insert(fake.address.clone(), test_device(&fake.address));
+            let cache = Arc::new(RwLock::new(DeviceCache::new()));
+            let dir = tempdir()?;
+            let (tx, _rx) = mpsc::channel(1);
+            let config = alert_config(all);
+            let messages = || async {
+                let state_guard = state.read().await;
+                let messages: Vec<_> = state_guard
+                    .alerts
+                    .iter()
+                    .map(|a| a.message.clone())
+                    .collect();
+                messages
+            };
+
+            // Two failed polls report the outage once.
+            for _ in 0..2 {
+                update_and_display(&state, &cache, dir.path(), &config, &tx).await?;
+            }
+            let failed = messages().await;
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert!(failed[0].contains("went offline"), "{failed:?}");
+
+            // The miner answers again, still too hot.
+            reqwest::Client::new()
+                .patch(format!("{url}/api/system", url = fake.url))
+                .json(&hot)
+                .send()
+                .await?
+                .error_for_status()?;
+            update_and_display(&state, &cache, dir.path(), &config, &tx).await?;
+            let recovered = messages().await;
+            assert_eq!(recovered.len(), 2, "{recovered:?}");
+            assert!(recovered[1].contains("temperature alert"), "{recovered:?}");
+            let state_guard = state.read().await;
+            assert_eq!(
+                state_guard.devices[&fake.address].status,
+                DeviceStatus::Online
+            );
+        }
+        Ok(())
     }
 }
