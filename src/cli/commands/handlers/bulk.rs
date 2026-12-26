@@ -1,6 +1,7 @@
 use super::config_view::print_config;
 use super::write_report::{DeviceWrite, finish, summary_json};
 use crate::api::address::ensure_payout_address;
+use crate::api::client::OTA_REFUSED;
 use crate::api::{
     AxeOsClient, CommandResult, Device, DeviceFilter, DeviceStatus, DeviceType, SettingsUpdate,
     WriteOutcome,
@@ -8,8 +9,7 @@ use crate::api::{
 use crate::cache::DeviceCache;
 use crate::cli::commands::{BulkAction, OutputFormat};
 use crate::output::{print_error, print_info, print_json, print_success, print_warning};
-use anyhow::Result;
-use futures::future::join_all;
+use anyhow::{Result, bail};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -19,6 +19,13 @@ pub async fn bulk(
     color: bool,
     cache_dir: Option<&Path>,
 ) -> Result<()> {
+    if matches!(
+        action,
+        BulkAction::UpdateFirmware { .. } | BulkAction::UpdateAxeOs { .. }
+    ) {
+        bail!(OTA_REFUSED);
+    }
+
     // Get cache directory, using default if not provided
     let cache_path = crate::cache::get_cache_dir(cache_dir)?;
     let cache_path_ref = cache_path.as_ref();
@@ -154,7 +161,19 @@ pub async fn bulk(
         BulkAction::WifiScan { .. } | BulkAction::ShowConfig { .. } => true, // WifiScan and ShowConfig don't need confirmation
     };
 
-    if !force && format == OutputFormat::Text {
+    // JSON output is for scripts, which cannot answer a prompt.
+    if !force && format == OutputFormat::Json {
+        let output = serde_json::json!({
+            "success": false,
+            "error": "Confirmation required, nothing was sent",
+            "message": "With --format json, add --force to confirm this change",
+            "timestamp": chrono::Utc::now()
+        });
+        print_json(&output, true)?;
+        bail!("Not confirmed: with --format json, add --force to confirm this change");
+    }
+
+    if !force {
         print_info(
             &format!(
                 "About to perform action on {count} device(s):",
@@ -214,32 +233,7 @@ pub async fn bulk(
             execute_update_settings(targets, &update, format, color).await
         }
         BulkAction::WifiScan { .. } => execute_wifi_scan(&target_devices, format, color).await,
-        BulkAction::UpdateFirmware {
-            firmware, parallel, ..
-        } => {
-            execute_update(
-                Update::Firmware,
-                &target_devices,
-                &firmware,
-                parallel,
-                format,
-                color,
-            )
-            .await
-        }
-        BulkAction::UpdateAxeOs {
-            axeos, parallel, ..
-        } => {
-            execute_update(
-                Update::AxeOs,
-                &target_devices,
-                &axeos,
-                parallel,
-                format,
-                color,
-            )
-            .await
-        }
+        BulkAction::UpdateFirmware { .. } | BulkAction::UpdateAxeOs { .. } => bail!(OTA_REFUSED),
         BulkAction::ShowConfig { .. } => execute_show_config(&target_devices, format, color).await,
         BulkAction::UpdateBitcoinAddress {
             bitcoin_address,
@@ -561,97 +555,6 @@ async fn execute_wifi_scan(devices: &[Device], format: OutputFormat, color: bool
         let output = serde_json::json!({
             "action": "wifi_scan",
             "total_devices": devices.len(),
-            "results": results,
-            "timestamp": chrono::Utc::now()
-        });
-        print_json(&output, true)?;
-    }
-
-    Ok(())
-}
-
-/// What a bulk update replaces on the device.
-#[derive(Clone, Copy)]
-enum Update {
-    Firmware,
-    AxeOs,
-}
-
-/// Execute a firmware or AxeOS update on all target devices
-async fn execute_update(
-    update: Update,
-    devices: &[Device],
-    url: &str,
-    parallel: usize,
-    format: OutputFormat,
-    color: bool,
-) -> Result<()> {
-    let (key, label) = match update {
-        Update::Firmware => ("firmware", "firmware"),
-        Update::AxeOs => ("axeos", "AxeOS"),
-    };
-    if format == OutputFormat::Text {
-        print_info(
-            &format!(
-                "Updating {label} on {count} device(s) (max {parallel} parallel)...",
-                count = devices.len()
-            ),
-            color,
-        );
-    }
-
-    let mut results = Vec::new();
-
-    // Process in batches for parallel updates
-    for batch in devices.chunks(parallel) {
-        let mut batch_futures = Vec::new();
-
-        for device in batch {
-            let client = AxeOsClient::new(&device.ip_address)?;
-            let name = device.name.clone();
-            let ip = device.ip_address.clone();
-
-            batch_futures.push(async move {
-                let result = match update {
-                    Update::Firmware => client.update_firmware(url).await,
-                    Update::AxeOs => client.update_axeos(url).await,
-                };
-                (name, ip, result)
-            });
-        }
-
-        let batch_results = join_all(batch_futures).await;
-
-        for (name, ip, result) in batch_results {
-            let message = command_error(result);
-            let success = message.is_none();
-
-            if format == OutputFormat::Text {
-                if success {
-                    print_success(&format!("✓ {name} {label} update started"), color);
-                } else {
-                    print_error(
-                        &format!("✗ {name} failed: {msg}", msg = message.as_ref().unwrap()),
-                        color,
-                    );
-                }
-            }
-
-            results.push(serde_json::json!({
-                "device": name,
-                "ip": ip,
-                "success": success,
-                "error": message
-            }));
-        }
-    }
-
-    if format == OutputFormat::Json {
-        let output = serde_json::json!({
-            "action": format!("update_{key}"),
-            (key): url,
-            "total_devices": devices.len(),
-            "parallel": parallel,
             "results": results,
             "timestamp": chrono::Utc::now()
         });
@@ -1094,5 +997,31 @@ mod tests {
         assert_eq!(info["stratumPort"], json!(3333));
         assert_eq!(info["frequency"], json!(575));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json_format_needs_force_to_change_a_device() -> Result<()> {
+        let device = FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::NerdQaxeV1_0).await?;
+        let dir = tempfile::tempdir()?;
+        save_cache(dir.path(), &[&device])?;
+        let restart = |force| BulkAction::Restart {
+            device_types: Vec::new(),
+            ip_addresses: Vec::new(),
+            all: true,
+            force,
+        };
+        let run = |action| bulk(action, OutputFormat::Json, false, Some(dir.path()));
+
+        assert!(run(restart(false)).await.is_err());
+        assert_eq!(device.restarts()?, 0);
+        run(restart(true)).await?;
+        assert_eq!(device.restarts()?, 1);
+        // Reading needs no confirmation.
+        run(BulkAction::ShowConfig {
+            device_types: Vec::new(),
+            ip_addresses: Vec::new(),
+            all: true,
+        })
+        .await
     }
 }

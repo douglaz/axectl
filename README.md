@@ -72,7 +72,7 @@ devices are kept in the cache directory of your platform, or in the one you set 
 
 ## Control one device
 
-Use the device name or its IP address:
+Use the device name or its IP address. If several devices share the name, use the address:
 
 ```bash
 axectl control bitaxe-401 show-config
@@ -85,11 +85,14 @@ axectl control 192.168.1.100 restart
 On most firmware, pool, WiFi and hostname changes take effect only after a restart. `--restart`
 restarts the device once it has applied the change.
 
+`update-firmware` and `update-axe-os` are refused, because axectl cannot upload an image yet. Use the
+web page of the device.
+
 ## Control many devices
 
 Choose devices with `--all`, `--device-type` or `--ip-address`; the last two can be repeated.
-Commands that change devices ask for confirmation unless you add `--force`. **With `--format json`
-they do not ask.**
+Commands that change devices ask for confirmation unless you add `--force`. With `--format json`
+there is no prompt, so they are refused without `--force`.
 
 ```bash
 axectl bulk show-config --all

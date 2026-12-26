@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::{Client, ClientBuilder};
+use reqwest::{Client, ClientBuilder, redirect::Policy};
 use std::time::Duration;
 use url::Url;
 
@@ -8,6 +8,11 @@ use super::settings::{FieldResult, SettingsUpdate, WriteOutcome};
 
 /// Attempts for reads around a settings write, and for reading back a value that settles late.
 const REQUEST_ATTEMPTS: u32 = 3;
+
+/// The update endpoints take the image itself as the request body. axectl used to send them a
+/// JSON object with the URL, which a device can write to flash in place of the image.
+pub const OTA_REFUSED: &str = "Firmware and AxeOS updates are not supported, nothing was sent: \
+     axectl cannot upload an image yet. Use the web page of the device instead";
 
 #[derive(Debug, Clone)]
 pub struct AxeOsClient {
@@ -35,6 +40,9 @@ impl AxeOsClient {
         let client = ClientBuilder::new()
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(5))
+            // Following a redirect would take requests, passwords included, to a host the user
+            // did not choose.
+            .redirect(Policy::none())
             .user_agent("axectl/0.1.0")
             .build()
             .context("Failed to create HTTP client")?;
@@ -355,82 +363,14 @@ impl AxeOsClient {
         Ok(scan_result)
     }
 
-    // Update firmware via OTA
-    pub async fn update_firmware(&self, firmware_url: &str) -> Result<CommandResult> {
-        let url = format!("{}/api/system/OTA", self.base_url);
-
-        let body = serde_json::json!({
-            "url": firmware_url
-        });
-
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .context("Failed to send firmware update request to device")?;
-
-        let result = if response.status().is_success() {
-            CommandResult {
-                success: true,
-                message: "Firmware update initiated".to_string(),
-                data: Some(serde_json::json!({"firmware_url": firmware_url})),
-                timestamp: chrono::Utc::now(),
-            }
-        } else {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            CommandResult {
-                success: false,
-                message: format!("Failed to update firmware: {error_text}"),
-                data: None,
-                timestamp: chrono::Utc::now(),
-            }
-        };
-
-        Ok(result)
+    /// Refused: see `OTA_REFUSED`.
+    pub async fn update_firmware(&self, _firmware_url: &str) -> Result<CommandResult> {
+        bail!(OTA_REFUSED)
     }
 
-    // Update AxeOS web interface
-    pub async fn update_axeos(&self, axeos_url: &str) -> Result<CommandResult> {
-        let url = format!("{}/api/system/OTAWWW", self.base_url);
-
-        let body = serde_json::json!({
-            "url": axeos_url
-        });
-
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .context("Failed to send AxeOS update request to device")?;
-
-        let result = if response.status().is_success() {
-            CommandResult {
-                success: true,
-                message: "AxeOS update initiated".to_string(),
-                data: Some(serde_json::json!({"axeos_url": axeos_url})),
-                timestamp: chrono::Utc::now(),
-            }
-        } else {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            CommandResult {
-                success: false,
-                message: format!("Failed to update AxeOS: {error_text}"),
-                data: None,
-                timestamp: chrono::Utc::now(),
-            }
-        };
-
-        Ok(result)
+    /// Refused: see `OTA_REFUSED`.
+    pub async fn update_axeos(&self, _axeos_url: &str) -> Result<CommandResult> {
+        bail!(OTA_REFUSED)
     }
 
     /// Switch the device to manual fan control at `speed_percent`, verified by read-back.
@@ -741,5 +681,54 @@ mod tests {
 
         mock.assert_async().await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_updates_are_refused_before_any_request() -> Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let any = server
+            .mock("POST", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let client = AxeOsClient::new(&server.url())?;
+
+        assert!(client.update_firmware("http://x/esp.bin").await.is_err());
+        assert!(client.update_axeos("http://x/www.bin").await.is_err());
+        any.assert_async().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_redirects_are_not_followed() -> Result<()> {
+        let other = FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::NerdQaxeV1_0).await?;
+        let mut server = mockito::Server::new_async().await;
+        for (method, path) in [
+            ("GET", "/api/system/info"),
+            ("PATCH", "/api/system"),
+            ("POST", "/api/system/restart"),
+        ] {
+            server
+                .mock(method, path)
+                .with_status(307)
+                .with_header("location", &format!("{url}{path}", url = other.url))
+                .create_async()
+                .await;
+        }
+        let client = AxeOsClient::new(&server.url())?.with_retry_delay(Duration::ZERO);
+
+        assert!(!client.health_check().await?);
+        assert!(client.get_complete_device_info().await.is_err());
+        let update = SettingsUpdate::from_json_str(r#"{"wifiPass": "secret"}"#)?;
+        assert!(
+            client
+                .patch_settings(&update.patch_body(&json!({})))
+                .await
+                .is_err()
+        );
+        assert!(!client.restart_system().await?.success);
+        assert!(other.patches()?.is_empty());
+        assert_eq!(other.restarts()?, 0);
+        Ok(())
     }
 }

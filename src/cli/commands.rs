@@ -220,13 +220,13 @@ pub enum ControlAction {
     /// Scan for WiFi networks
     WifiScan,
 
-    /// Update firmware via OTA
+    /// Update firmware (not supported yet: refused, nothing is sent)
     UpdateFirmware {
         /// Firmware URL or file path
         firmware: String,
     },
 
-    /// Update AxeOS web interface
+    /// Update AxeOS web interface (not supported yet: refused, nothing is sent)
     UpdateAxeOs {
         /// AxeOS update URL or file path
         axeos: String,
@@ -249,7 +249,7 @@ pub enum BulkAction {
         /// Target all devices
         #[arg(long)]
         all: bool,
-        /// Skip confirmation prompt
+        /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
         force: bool,
     },
@@ -267,7 +267,7 @@ pub enum BulkAction {
         /// Target all devices
         #[arg(long)]
         all: bool,
-        /// Skip confirmation prompt
+        /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
         force: bool,
         /// Restart the devices that applied the change
@@ -289,7 +289,7 @@ pub enum BulkAction {
         /// Target all devices
         #[arg(long)]
         all: bool,
-        /// Skip confirmation prompt
+        /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
         force: bool,
         /// Restart the devices that applied the change (pool, WiFi and hostname settings
@@ -311,7 +311,7 @@ pub enum BulkAction {
         all: bool,
     },
 
-    /// Update firmware on selected devices
+    /// Update firmware on selected devices (not supported yet: refused, nothing is sent)
     UpdateFirmware {
         /// Firmware URL or file path
         firmware: String,
@@ -324,7 +324,7 @@ pub enum BulkAction {
         /// Target all devices
         #[arg(long)]
         all: bool,
-        /// Skip confirmation prompt
+        /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
         force: bool,
         /// Maximum parallel operations
@@ -332,7 +332,7 @@ pub enum BulkAction {
         parallel: usize,
     },
 
-    /// Update AxeOS on selected devices
+    /// Update AxeOS on selected devices (not supported yet: refused, nothing is sent)
     UpdateAxeOs {
         /// AxeOS update URL or file path
         axeos: String,
@@ -345,7 +345,7 @@ pub enum BulkAction {
         /// Target all devices
         #[arg(long)]
         all: bool,
-        /// Skip confirmation prompt
+        /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
         force: bool,
         /// Maximum parallel operations
@@ -379,7 +379,7 @@ pub enum BulkAction {
         /// Target all devices
         #[arg(long)]
         all: bool,
-        /// Skip confirmation prompt
+        /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
         force: bool,
         /// Restart the devices that applied the change (on most firmware the pool user
