@@ -18,6 +18,9 @@ structure Dev where
   online : Bool
   /-- `temperature_celsius` of the device's stats, if it has any. -/
   temp : Option Int
+  /-- `last_seen`, in seconds. Only pruning in `CacheFile.lean` reads it. The monitor never does, so
+  `afterPoll` leaves out that a good poll renews it. -/
+  lastSeen : Int
   deriving DecidableEq
 
 /-- Result of `collect_device_stats` for an address: `none` for an error or a timeout. A reply

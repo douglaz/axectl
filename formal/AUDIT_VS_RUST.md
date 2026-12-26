@@ -12,10 +12,11 @@ first audit was made on `1950638`, before the fixes. No Rust file is changed on 
 - **P2-5, P2-7, P2-8 and P2-10 are closed.**
 - **P2-1 is open and matters for heat.** With the fan fixed at 0 %, the firmware's own shutdown is
   the only protection left, and axectl never checks that it is set.
-- **Six more defects are open in `5a4a1d5`**: A1 to A4, a deadlock (L1) and redirects (R1). None
+- **Seven more defects are open in `5a4a1d5`**: A1 to A5, a deadlock (L1) and redirects (R1). None
   is fixed in Rust. The model shows each one, and states what the next Rust version (v2) must do.
-- Three of them limit results above. The monitor can stop polling (A2, L1), so P1-5 holds only
-  while it runs. Redirects (R1) can carry a request past the selected devices.
+- Several of them limit results above. The monitor can stop polling (A2, L1), so P1-5 holds only
+  while it runs. `list --watch` can end by itself (A4, A5). Redirects (R1) can carry a request past
+  the selected devices.
 
 axectl still reads miners and sends settings. It has no autotune loop, no limits per board, no
 action on overheating, no `--dry-run` and no rollback (`README.md:435` lists it as future work). So:
@@ -58,12 +59,14 @@ code (`src/cli/commands/handlers/list.rs:141-765`), now in `ListWatch.lean`.
 |---|---|
 | An alert is raised exactly for a wanted device, marked online in the cache, that answers above the threshold | `ListWatch.alert_iff` |
 | For devices the cache marks online, both loops raise the same alerts for the same answers | `list_and_monitor_agree` |
-| Failed polls do not end the watch, if no other process writes the cache file | `list_alert_recovers_after_poll_failures` |
+| **Without `--discover`:** failed polls do not end the watch, if no other process writes the cache file | `list_alert_recovers_after_poll_failures` |
+| **With `--discover`:** the same holds only while every discovery that finds the miner also reads its type, and the miner is never pruned | `watch_goes_on_while_type_is_read` |
 
 Unlike the monitor, this loop reads the device list from the file in every round. That is where A4
-comes in.
+comes in. With `--discover` the same process also rewrites that file at the start of every round. That
+is where A5 comes in: the first of the two results says nothing about such a run.
 
-## Open defects A1 to A4, L1 and R1
+## Open defects A1 to A5, L1 and R1
 
 All were found by reading the code, and none was run. The table is about `5a4a1d5`.
 
@@ -72,10 +75,13 @@ All were found by reading the code, and none was run. The table is about `5a4a1d
 | A1 | Firmware and AxeOS updates post `{"url": ...}` as JSON. An endpoint that writes the body to flash never gets the image. | `src/api/client.rs:359-434` | `json_is_never_firmware`, `json_never_stores_the_image` |
 | A2 | Each mDNS discovery leaves a daemon thread and its sockets behind. When the descriptors run out, every poll fails and no temperature alert is raised. | `src/discovery/mdns.rs:78` | `leak_exhausts_descriptors`, `leak_silences_all_alerts` |
 | A3 | If two miners share a name, the order of a `HashMap` picks which one is written to or restarted. | `src/cache.rs:212-226` | `shared_name_hits_either_miner` |
+| A3 | A miner that gets a new address is listed twice, because `serial_number` is never compared. | `src/cache.rs:152-162` | `moved_miner_is_listed_twice` |
 | A3 | An address that is not in the cache falls back to a miner that has it as its name. | same | `address_falls_back_to_name` |
 | A4 | A save truncates the file first, so readers can find it empty or cut off. | `src/cache.rs:129` | `save_exposes_empty_file`, `save_exposes_partial_file` |
 | A4 | `list --watch` ends for good on one empty selection, with exit code 0. | `src/cli/commands/handlers/list.rs:196-223` | `empty_selection_ends_watch` |
 | A4 | Discovery treats an unreadable file as an empty one, and saves over it. Every device it does not find itself is forgotten. | `src/cli/commands/handlers/discovery.rs:52-56`, `174` | `torn_read_forgets_devices` |
+| A4 | A file whose `version` is not 2 loads as an empty cache, with a warning in the log only. The watch then ends with exit code 0, and discovery saves over the file. | `src/cache.rs:104-110` | `unsupported_version_loads_empty`, `unsupported_version_ends_watch`, `unsupported_version_forgets_devices` |
+| A5 | With `--device-type`, `list --watch --discover` can end itself with exit code 0. If a miner passes the health check but its info request fails, mDNS reports it as `unknown`, `update_device` puts that over the known type, and the selection is empty. | `src/discovery/mdns.rs:235-239`, `src/cache.rs:152-156`, `src/cli/commands/handlers/list.rs:143-223` | `unread_info_ends_watch`, `hot_miner_ends_its_own_watch` |
 | L1 | `poll_devices` locks `state`, then `cache`; discovery locks `cache`, then `state`. With `monitor --discover` they can block each other for ever. | `src/cli/commands/handlers/monitor_async.rs:499-500`, `338-339` | `monitor_deadlocks`, `no_order_fits` |
 | R1 | Redirects are followed to any host, up to ten times. A settings write keeps its method and body after a 301, 302, 307 or 308, also if it holds a WiFi or pool password. | `src/api/client.rs:35` | `settings_follow_redirect`, `restart_follows_redirect` |
 | R1 | A host that redirects to a miner is listed as that miner. | same | `redirecting_host_looks_like_a_miner` |
@@ -93,6 +99,15 @@ Notes:
   other: discovery reads the half-written file, finds nothing, saves an empty list, and `list`
   loads that (`torn_read_ends_watch_with_success`). `monitor --discover` can race with itself,
   because `perform_discovery` writes the file without taking the `cache` lock.
+- **A4, another version**: here `list` needs no `--discover` to end with exit code 0. The file has to
+  parse, so this is about a version that keeps the current fields.
+- **A5** needs neither a second process nor a half-written file. mDNS runs before the probe of cached
+  addresses and the scan, and its answer is kept even if they read the type a moment later
+  (`mdns_answer_hides_the_scan`). The probe and the scan never report `unknown` for an info request
+  that failed, so a run with `--no-mdns` is not affected. A miner whose info fails drops out without a
+  word, and its alerts with it, until its info is read again; `bulk --device-type` leaves it out too.
+  The watch ends in the round that leaves no miner selected. A discovery by another process does the
+  same to a `list --watch --device-type` without `--discover`.
 - **A4, one device**: `axectl control` also treats an unreadable file as an empty one
   (`control.rs:43`). It prints "Device not found", and a restart or update then exits with code 0
   (`control.rs:70`).
@@ -111,20 +126,41 @@ simpler fix would miss.
 |---|---|---|---|
 | A1 | First refuse both updates before any request. Later, post the image itself, checked, in the format this firmware reads. | `refusal_never_flashes`, `upload_stores_exact_image`, `json_is_never_uploaded` | Multipart to an endpoint that expects raw bytes stores the multipart header too (`multipart_breaks_raw_endpoint`). The first byte does not reveal a download that was cut off (`magic_accepts_truncated_image`), so a digest is needed. |
 | A2 | Shut every daemon down from a `Drop` guard, and count daemons that are still closing in the limit. | `guard_bounds_descriptors`, `guard_leaks_nothing` | `shutdown()` as the last statement misses early returns (`shutdown_at_end_still_leaks`). A guard that nobody waits for has no bound (`guard_without_waiting_is_unbounded`). |
+| A3 | A device found with a serial number replaces every entry that has the same one. | `moved_miner_replaces_old_entry`, `moved_miner_keeps_its_name`, `replace_keeps_entries_distinct` | Comparing the two fields with `==` also matches `None` with `None`, and drops miners that were not identified (`comparing_none_drops_other_miners`). |
 | A3 | A name must match exactly one cached device, or nothing is sent. An address matches addresses only. | `request_needs_unique_target`, `shared_name_sends_nothing`, `unknown_address_sends_nothing`, `order_does_not_matter` | |
 | A4 | Save to a temporary file, then rename it. | `target_always_complete`, `open_file_never_changes`, `load_never_torn` | If two saves share the temporary name, an empty file can be published (`shared_temp_name_publishes_empty_file`). |
-| A4 | Load, merge and save under one lock on the file. Never save after a failed load. | `locked_updates_keep_devices`, `discovery_never_forgets`, `retry_failure_is_not_empty` | Renaming alone still loses devices that another process added in between (`atomic_saves_still_lose_devices`). |
+| A4 | Load, merge and save under one lock on the file. Never save after a failed load. Devices seen within the last seven days are then never lost. | `locked_updates_keep_devices`, `discovery_never_forgets`, `update_keeps_iff`, `retry_failure_is_not_empty` | Renaming alone still loses devices that another process added in between (`atomic_saves_still_lose_devices`). |
 | A4 | `list --watch` keeps running, reports the bad round, and keeps polling every miner it has selected before. | `watch_never_ends`, `alert_survives_cache_failures`, `unusable_list_is_reported` | A loop that only retries raises no alert while the list is empty (`retry_alone_is_silent`). |
+| A4 | Treat another `version` as a failed load, not as an empty cache. | `unsupported_version_is_kept` | |
+| A5 | If mDNS cannot read the info, keep the type the cache has for the address. | `known_miner_stays_watched`, `hot_miner_stays_watched` | |
 | L1 | Always lock `state` before `cache`. | `monitor_never_deadlocks`, `ordered_never_deadlocks` | The start-up code breaks this order too (`startup_breaks_the_order`). |
 | R1 | Use `Policy::none()`. A redirect is then a failure. | `reaches_only_its_target`, `redirect_is_failure`, `bulk_reaches_only_selected` | |
 
 Limits of these requirements:
 
-- **A2**: `mdns-sd` reports `Shutdown` just before it closes its sockets, so even a guard that waits for
-  the report can overlap for a moment. One daemon for the whole process avoids that.
+- **A2**: `mdns-sd` reports `Shutdown` just before it closes its sockets, so even a guard that waits
+  for the report can overlap for a moment. One daemon for the whole process avoids that.
 - **A3**: "one device" means one *cached* device. A miner whose address changed stays in the cache
-  under the old one for up to seven days, so its name is refused until the old entry is dropped.
-  Replacing entries with the same `serial_number` would prevent that.
+  under the old one until it has not been seen for seven days (`expired_entry_is_dropped`), and until
+  then its name is refused. Replacing entries with the same `serial_number` prevents that, but only if
+  both entries have one.
+- **A3 without a serial number**: if the info request fails, mDNS stores `serial_number: None`, so
+  there is nothing to compare, and the old entry stays as it does today
+  (`missing_serial_replaces_by_address_only`, `missing_serial_keeps_old_entry`). If both entries
+  have the same name, the name is refused (`missing_serial_blocks_shared_name`). More often the
+  names differ, because the new entry gets its mDNS host name; the old name then still means the old
+  address (`missing_serial_old_name_means_old_address`). The next discovery that reads the info
+  removes both leftovers (`later_answer_removes_old_entry`). An answer without info also erases the
+  serial number of an entry at the same address. The model does not require v2 to keep it, but it
+  should, as with the type.
+- **A4 and pruning**: `discovery_never_forgets` and `locked_updates_keep_devices` cover the seven days
+  after a device was last seen. After that discovery drops it on purpose, unless it finds it again.
+  The two theorems are about merging and pruning only: the replacement for A3 also removes the old
+  address of a miner that moved, and nothing else (`mem_replace`).
+- **A5**: the watch still loses a miner that is pruned, or whose address now answers as another type.
+  A miner whose info was never read has no type to keep, and stays outside a `--device-type` selection
+  (`first_unread_answer_stays_unknown`). A kept type can be wrong if another board took over the
+  address and cannot be read, so a write still has to check the board first (P2-4).
 - **A4**: a sudden power loss is not modelled. A miner that was removed on purpose is polled until
   `list --watch` is restarted.
 - **L1**: the model covers these two locks. It does not cover waiting for a full channel, so no
@@ -226,9 +262,14 @@ lake build
 lake env leanchecker AxectlFormal AxectlFormal.Address AxectlFormal.Settings AxectlFormal.Client \
   AxectlFormal.Controller AxectlFormal.HardwareSafety AxectlFormal.Autotune AxectlFormal.Monitor \
   AxectlFormal.FleetControl AxectlFormal.PoolSafety AxectlFormal.FanZero AxectlFormal.LockOrder \
-  AxectlFormal.ListWatch AxectlFormal.CacheFile AxectlFormal.MdnsLeak AxectlFormal.NameLookup \
-  AxectlFormal.Redirect AxectlFormal.Ota AxectlFormal.AxiomAudit
+  AxectlFormal.ListWatch AxectlFormal.CacheFile AxectlFormal.ListDiscover AxectlFormal.MdnsLeak \
+  AxectlFormal.NameLookup AxectlFormal.Redirect AxectlFormal.Ota AxectlFormal.AxiomAudit
 ```
 
-`AxiomAudit.lean` fails the build if any declaration uses an axiom other than `propext`,
-`Classical.choice` or `Quot.sound`, or if one of the theorems it lists by name is missing.
+There are 20 modules, and `leanchecker` gets all of them: 18 with the model, the root `AxectlFormal`,
+which only imports, and `AxiomAudit`.
+
+`AxiomAudit.lean` looks at every declaration of the 18 model modules. It fails the build if one uses
+an axiom other than `propext`, `Classical.choice` or `Quot.sound`, if a theorem it lists by name is
+missing, or if this file cites a theorem that is not on that list. Lake does not notice a change to
+this file alone, so run `lake clean` before the build after editing it.

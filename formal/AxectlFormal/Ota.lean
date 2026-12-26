@@ -40,7 +40,9 @@ theorem json_never_stores_the_image {image : Bytes} (h : image.head? ≠ some 0x
   rintro rfl
   exact h (by simp [RawEndpoint, jsonBody, ascii])
 
-/-- Both commands send that request to every device they select, and nothing refuses them. -/
+/-- Both commands send that request to every device they select, and no check of the URL or the
+device refuses them. The only thing in the way is the prompt of `axectl bulk` in text mode without
+`--force` (`confirmed`, bulk.rs:157). `axectl control` and `bulk --format json` do not ask. -/
 theorem update_commands_always_send (url : String) (e : DeviceEnv) :
     single (.firmware url) e = [.ota url] ∧ single (.axeos url) e = [.otaWww url] := ⟨rfl, rfl⟩
 

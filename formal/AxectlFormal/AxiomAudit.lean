@@ -13,6 +13,7 @@ import AxectlFormal.FanZero
 import AxectlFormal.LockOrder
 import AxectlFormal.ListWatch
 import AxectlFormal.CacheFile
+import AxectlFormal.ListDiscover
 import AxectlFormal.MdnsLeak
 import AxectlFormal.NameLookup
 import AxectlFormal.Redirect
@@ -21,11 +22,13 @@ import AxectlFormal.Ota
 /-!
 # Axiom audit
 
-Runs at build time over every declaration of every `AxectlFormal` module, compiler-generated
-ones included. The build fails if a module declares an axiom, or if anything depends on an axiom
-other than `propext`, `Classical.choice` and `Quot.sound`. That rules out `sorry` (`sorryAx`) and
-`native_decide` (`Lean.ofReduceBool`, `Lean.trustCompiler` or a generated axiom). It also fails
-if one of the headline theorems is missing or is no longer a theorem.
+Runs at build time over every declaration of the 18 model modules in `requiredModules`,
+compiler-generated ones included. It cannot see this module itself, nor the root `AxectlFormal`,
+which only imports; `leanchecker` checks all 20. The build fails if a module declares an axiom, or
+if anything depends on an axiom other than `propext`, `Classical.choice` and `Quot.sound`. That
+rules out `sorry` (`sorryAx`) and `native_decide` (`Lean.ofReduceBool`, `Lean.trustCompiler` or a
+generated axiom). It also fails if a theorem of `requiredTheorems` is missing or is no longer a
+theorem, or if `AUDIT_VS_RUST.md` cites a theorem that is not on that list.
 -/
 
 open Lean Elab Command
@@ -40,10 +43,11 @@ def requiredModules : List Name := [
   `AxectlFormal.HardwareSafety, `AxectlFormal.Autotune, `AxectlFormal.Monitor,
   `AxectlFormal.FleetControl, `AxectlFormal.PoolSafety, `AxectlFormal.FanZero,
   `AxectlFormal.LockOrder, `AxectlFormal.ListWatch, `AxectlFormal.CacheFile,
-  `AxectlFormal.MdnsLeak, `AxectlFormal.NameLookup, `AxectlFormal.Redirect, `AxectlFormal.Ota]
+  `AxectlFormal.ListDiscover, `AxectlFormal.MdnsLeak, `AxectlFormal.NameLookup,
+  `AxectlFormal.Redirect, `AxectlFormal.Ota]
 
-/-- The theorems `AUDIT_VS_RUST.md` relies on: closed P1s and open gaps of the Rust code
-(`Axectl.Rust`), then the targets for the next Rust version (`Axectl.Spec`). -/
+/-- Every theorem `AUDIT_VS_RUST.md` cites, and a few more, about the Rust code (`Axectl.Rust`) and
+about the design and the next Rust version (`Axectl.Spec`). -/
 def requiredTheorems : List Name := [
   ``Axectl.Rust.mcp_unknown_type_targets_none, ``Axectl.Rust.printed_type_roundtrips,
   ``Axectl.Rust.settings_within_safe_envelope, ``Axectl.Rust.every_write_within_safe_envelope,
@@ -93,7 +97,73 @@ def requiredTheorems : List Name := [
   ``Axectl.Locks.ordered_never_deadlocks, ``Axectl.Locks.run_length,
   ``Axectl.Locks.greedy_workConserving, ``Axectl.Spec.Locks.monitor_never_deadlocks,
   ``Axectl.Spec.Redirect.reaches_only_its_target, ``Axectl.Spec.Redirect.redirect_is_failure,
-  ``Axectl.Spec.Redirect.delivered_exactly, ``Axectl.Spec.Redirect.bulk_reaches_only_selected]
+  ``Axectl.Spec.Redirect.delivered_exactly, ``Axectl.Spec.Redirect.bulk_reaches_only_selected,
+  -- A3 to A5: moved miners, file versions, pruning, `--discover`
+  ``Axectl.Rust.CacheFile.unsupported_version_ends_watch,
+  ``Axectl.Rust.CacheFile.unsupported_version_loads_empty,
+  ``Axectl.Rust.CacheFile.unsupported_version_forgets_devices,
+  ``Axectl.Spec.CacheFile.unsupported_version_is_kept,
+  ``Axectl.Spec.CacheFile.expired_entry_is_dropped, ``Axectl.Spec.CacheFile.update_keeps_iff,
+  ``Axectl.Rust.ListDiscover.watch_goes_on_while_type_is_read,
+  ``Axectl.Spec.ListDiscover.known_miner_stays_watched,
+  ``Axectl.Rust.ListDiscover.hot_miner_ends_its_own_watch,
+  ``Axectl.Spec.ListDiscover.first_unread_answer_stays_unknown,
+  ``Axectl.Rust.ListDiscover.mdns_answer_hides_the_scan,
+  ``Axectl.Spec.ListDiscover.hot_miner_stays_watched,
+  ``Axectl.Rust.ListDiscover.unread_info_ends_watch,
+  ``Axectl.Spec.Names.missing_serial_keeps_old_entry,
+  ``Axectl.Spec.Names.missing_serial_blocks_shared_name,
+  ``Axectl.Spec.Names.comparing_none_drops_other_miners,
+  ``Axectl.Spec.Names.missing_serial_old_name_means_old_address,
+  ``Axectl.Spec.Names.moved_miner_keeps_its_name,
+  ``Axectl.Spec.Names.moved_miner_replaces_old_entry,
+  ``Axectl.Spec.Names.replace_keeps_entries_distinct,
+  ``Axectl.Spec.Names.later_answer_removes_old_entry, ``Axectl.Spec.Names.mem_replace,
+  ``Axectl.Spec.Names.missing_serial_replaces_by_address_only,
+  ``Axectl.Rust.Names.moved_miner_is_listed_twice,
+  -- other results about the code
+  ``Axectl.Rust.nonzero_padding_accepted, ``Axectl.Rust.patchBody_no_flat_pool_keys,
+  ``Axectl.Rust.poolEntry_preserves, ``Axectl.Rust.patchBody_only_requested,
+  ``Axectl.Rust.patchBody_fan_key, ``Axectl.Rust.poolEntry_keeps_password,
+  ``Axectl.Rust.unknown_key_refuses_all, ``Axectl.Rust.bad_value_refuses_all,
+  ``Axectl.Rust.restart_only_after_updated, ``Axectl.Rust.no_write_without_read,
+  ``Axectl.Rust.at_most_one_patch, ``Axectl.Rust.updated_sound,
+  ``Axectl.Rust.patch_delivered_at_most_once, ``Axectl.Rust.updated_coreVoltage_exact,
+  ``Axectl.Rust.http_error_is_failure, ``Axectl.Rust.mcp_unmatched_is_error,
+  ``Axectl.Rust.mcp_success_means_all, ``Axectl.Rust.mcp_all_includes_offline,
+  ``Axectl.Rust.json_skips_confirmation, ``Axectl.Rust.parallel_zero_refused,
+  ``Axectl.Rust.cli_targets_distinct, ``Axectl.Rust.unconfirmed_text_sends_nothing,
+  ``Axectl.Rust.read_only_actions_do_not_mutate, ``Axectl.Rust.mdns_gamma_sound,
+  ``Axectl.Rust.invalid_settings_send_nothing, ``Axectl.Rust.mdns_agrees_with_scan,
+  ``Axectl.Rust.bulk_touches_only_selected, ``Axectl.Rust.any_model_name_is_nerdqaxe,
+  ``Axectl.Rust.all_overrides_other_filters, ``Axectl.Rust.mcp_touches_only_selected,
+  ``Axectl.Rust.cached_type_never_rechecked, ``Axectl.Rust.mcp_printed_type_targets_only_that_type,
+  ``Axectl.Rust.hardware_settings_still_unchecked, ``Axectl.Rust.fan_mode_still_unchecked,
+  ``Axectl.Rust.envelope_edges, ``Axectl.Rust.Monitor.jsonRows_correct,
+  ``Axectl.Rust.Monitor.failed_poll_then_recovery, ``Axectl.Rust.Monitor.alerting_device_is_shown,
+  ``Axectl.Rust.Monitor.unwanted_type_never_alerts, ``Axectl.Rust.Monitor.dead_sensor_is_silent,
+  ``Axectl.Rust.switch_to_cleared_fallback_accepted, ``Axectl.Rust.working_pool_entry_survives,
+  ``Axectl.Rust.working_pool_survives, ``Axectl.Rust.clearing_fallback_can_clear_primary,
+  ``Axectl.Rust.cutoff_from_axectl_bounds_temperature,
+  ``Axectl.Rust.fan_zero_at_full_power_accepted, ``Axectl.Rust.fan_command_leaves_cutoff,
+  ``Axectl.Rust.fan_zero_accepted, ``Axectl.Rust.working_cutoff_bounds_temperature,
+  ``Axectl.Rust.Redirect.at_most_eleven_hosts,
+  -- other results about the design
+  ``Axectl.Spec.dryRun_plan_covers_apply, ``Axectl.Spec.dryRun_sends_no_mutation,
+  ``Axectl.Spec.fixed_ranges_are_not_board_limits, ``Axectl.Spec.persistent_emergency_halts,
+  ``Axectl.Spec.emergency_strictly_cools, ``Axectl.Spec.any_requests_preserve_envelope,
+  ``Axectl.Spec.never_steps_up_unless_cool, ``Axectl.Spec.tighter_board_refuses,
+  ``Axectl.Spec.board_mismatch_refused, ``Axectl.Spec.apply_preserves_envelope,
+  ``Axectl.Spec.ramp_needs_good_telemetry, ``Axectl.Spec.autotune_moves_bounded,
+  ``Axectl.Spec.telemetry_loss_falls_back, ``Axectl.Spec.autotune_terminates,
+  ``Axectl.Spec.hot_rung_never_revisited, ``Axectl.Spec.ListWatch.unusable_list_is_reported]
+
+/-- The document as it was when this module was compiled. -/
+def auditDoc : String := include_str "../AUDIT_VS_RUST.md"
+
+/-- Whether the document cites `c` in backticks, by its last name or with some of its namespace. -/
+def cited (c : Name) : Bool :=
+  (auditDoc.splitOn "`").any fun p => !p.isEmpty && (s!".{c}").endsWith s!".{p}"
 
 /-- Lemmas Lean generates for each type. They are checked, but not listed. -/
 def generated (env : Environment) (c : Name) : Bool :=
@@ -108,6 +178,9 @@ elab "#audit_axioms" : command => do
   for t in requiredTheorems do
     unless (env.find? t) matches some (.thmInfo _) do
       throwError "axiom audit: {t} is not a theorem"
+  let audited := mods.filter (`AxectlFormal).isPrefixOf
+  unless audited.size = requiredModules.length do
+    throwError "axiom audit: {audited.size} modules imported, {requiredModules.length} listed"
   let mut total := 0
   let mut lines : Array String := #[]
   let mut bad : Array String := #[]
@@ -122,9 +195,12 @@ elab "#audit_axioms" : command => do
       unless extra.isEmpty do bad := bad.push s!"{c} depends on {extra}"
       if (info matches .thmInfo _) && !generated env c then
         lines := lines.push s!"{c}: {axs.toList}"
+        if cited c && !requiredTheorems.contains c then
+          bad := bad.push s!"AUDIT_VS_RUST.md cites {c}, which is not in requiredTheorems"
   unless bad.isEmpty do
     throwError "axiom audit failed:\n{"\n".intercalate bad.toList}"
-  logInfo s!"axiom audit passed: {total} declarations, {lines.size} theorems\n{
+  logInfo s!"axiom audit passed: {audited.size} modules, {total} declarations, {
+    lines.size} theorems, {requiredTheorems.length} required by name\n{
     "\n".intercalate (lines.qsort (· < ·)).toList}"
 
 #audit_axioms

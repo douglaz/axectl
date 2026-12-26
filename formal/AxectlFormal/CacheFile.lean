@@ -52,11 +52,15 @@ namespace Axectl.Rust.CacheFile
 
 open Axectl.CacheFile Axectl.Rust.Monitor Axectl.Rust.ListWatch
 
-/-- `DeviceCache::load`, cache.rs:82, for a JSON parser `parse`. -/
-def load (parse : Bytes → Option (List Dev)) : Option Bytes → Load
+/-- The JSON parser: the `version` field and the devices, or `none` for text it refuses. -/
+abbrev Parser := Bytes → Option (Nat × List Dev)
+
+/-- `DeviceCache::load`, cache.rs:82. A file that parses but has a version other than 2 loads as an
+empty cache, cache.rs:104-110; the only sign is a line in the log. -/
+def load (parse : Parser) : Option Bytes → Load
   | none => .ok []
   | some b => match parse b with
-    | some ds => .ok ds
+    | some (version, ds) => if version = 2 then .ok ds else .ok []
     | none => .failed
 
 /-- `DeviceCache::save`, cache.rs:116. -/
@@ -65,7 +69,7 @@ def save (w : Nat) (path : String) (doc : Bytes) : List FileOp := [.create w pat
 /-- **Gap (A4).** After the first step of a save over any existing file, a reader finds the file
 empty. The JSON parser refuses empty input, so the load fails. -/
 theorem save_exposes_empty_file {s : FS} {path : String} {i : Nat} (h : s.dir path = some i)
-    (w : Nat) (parse : Bytes → Option (List Dev)) (hp : parse [] = none) :
+    (w : Nat) (parse : Parser) (hp : parse [] = none) :
     (s.exec (.create w path)).read path = some [] ∧
     load parse ((s.exec (.create w path)).read path) = .failed := by
   have : (s.exec (.create w path)).read path = some [] := by simp [FS.exec, FS.read, h, upd]
@@ -83,24 +87,61 @@ theorem save_exposes_partial_file {s : FS} {path : String} {i : Nat} (h : s.dir 
 def merge (cache found : List Dev) : List Dev :=
   cache.filter (fun d => !found.any (·.ip == d.ip)) ++ found
 
-/-- The device list `perform_discovery` saves, discovery.rs:38-57 and 166-174: after a failed
-load it starts from an empty cache. The removal of devices not seen for 7 days is left out. -/
-def discoverySaves (l : Load) (found : List Dev) : List Dev :=
+/-- Seven days in seconds, discovery.rs:172. -/
+def maxAge : Int := 7 * 24 * 3600
+
+/-- The test of `prune`, cache.rs:194-197: the device was seen less than seven days before `now`. -/
+def withinPruneWindow (now : Int) (d : Dev) : Bool := now - maxAge < d.lastSeen
+
+/-- `prune`, cache.rs:194. -/
+def prune (now : Int) (cache : List Dev) : List Dev := cache.filter (withinPruneWindow now)
+
+/-- The device list `perform_discovery` saves at time `now`, discovery.rs:38-57 and 166-174: after a
+failed load it starts from an empty cache. Devices found get a new `last_seen` before the pruning,
+so only devices that were not found can expire. -/
+def discoverySaves (now : Int) (l : Load) (found : List Dev) : List Dev :=
   match l with
-  | .ok cache => merge cache found
-  | .failed => merge [] found
+  | .ok cache => prune now (merge cache found)
+  | .failed => prune now (merge [] found)
 
 /-- **Gap (A4).** A discovery that meets a half-written file replaces the whole device list with
-what it finds itself. Every other device is forgotten. -/
-theorem torn_read_forgets_devices (found : List Dev) : discoverySaves .failed found = found := by
-  simp [discoverySaves, merge]
+what it finds itself. Every other device is forgotten, however recently it was seen. -/
+theorem torn_read_forgets_devices {now : Int} {found : List Dev}
+    (hf : ∀ d ∈ found, withinPruneWindow now d = true) :
+    discoverySaves now .failed found = found := by
+  simpa [discoverySaves, merge, prune] using hf
 
 /-- **Gap (A4), the full chain.** `list --watch --discover` meets a half-written file, finds
 nothing itself, saves an empty list, loads it and exits with code 0. The miner that overheats
 afterwards raises no alert. -/
-theorem torn_read_ends_watch_with_success (c : Cfg) (r : Poll) (rest : List Round) :
-    run c (⟨.ok (discoverySaves .failed []), r⟩ :: rest) = ([], .success) :=
+theorem torn_read_ends_watch_with_success (c : Cfg) (now : Int) (r : Poll) (rest : List Round) :
+    run c (⟨.ok (discoverySaves now .failed []), r⟩ :: rest) = ([], .success) :=
   empty_selection_ends_watch c (by simp [torn_read_forgets_devices, selected]) r rest
+
+/-! ## A file with another version number: a second way to an empty list -/
+
+/-- **Gap (A4).** A complete file whose version is not 2 loads as an empty cache, not as an error,
+whatever devices it lists. -/
+theorem unsupported_version_loads_empty {parse : Parser} {b : Bytes} {version : Nat}
+    {ds : List Dev} (hp : parse b = some (version, ds)) (hv : version ≠ 2) :
+    load parse (some b) = .ok [] := by
+  simp [load, hp, hv]
+
+/-- **Gap (A4).** So `list --watch` ends with exit code 0 at such a file, also without
+`--discover`. A half-written file alone would have been an error. -/
+theorem unsupported_version_ends_watch {parse : Parser} {b : Bytes} {version : Nat}
+    {ds : List Dev} (hp : parse b = some (version, ds)) (hv : version ≠ 2) (c : Cfg) (r : Poll)
+    (rest : List Round) : run c (⟨load parse (some b), r⟩ :: rest) = ([], .success) := by
+  rw [unsupported_version_loads_empty hp hv]
+  exact empty_selection_ends_watch c rfl r rest
+
+/-- **Gap (A4).** Discovery saves over such a file and keeps only what it finds itself. -/
+theorem unsupported_version_forgets_devices {parse : Parser} {b : Bytes} {version : Nat}
+    {ds : List Dev} (hp : parse b = some (version, ds)) (hv : version ≠ 2) {now : Int}
+    {found : List Dev} (hf : ∀ d ∈ found, withinPruneWindow now d = true) :
+    discoverySaves now (load parse (some b)) found = found := by
+  rw [unsupported_version_loads_empty hp hv]
+  simpa [discoverySaves, merge, prune] using hf
 
 /-! ## Lost updates -/
 
@@ -116,7 +157,8 @@ def access (s : List Dev × (Nat → List Dev)) : Access → List Dev × (Nat �
 
 /-- **Design constraint.** Even if every load and save is atomic, a device that one process adds
 is lost when another saves the copy it loaded before. `list --watch` holds its copy for the whole
-poll, up to 60 s. Renaming a temporary file does not cure this. -/
+poll, up to 60 s. Renaming a temporary file does not cure this. Pruning is left out here; it only
+removes more. -/
 theorem atomic_saves_still_lose_devices (cache : List Dev) (new : Dev)
     (h : ∀ d ∈ cache, d.ip ≠ new.ip) (mem : Nat → List Dev) :
     let s := [.load 0, .load 1, .save 1 [new], .save 0 []].foldl access (cache, mem)
@@ -339,15 +381,27 @@ theorem open_file_never_changes {Valid : Bytes → Prop} {s s' : Sys} (h : Inv V
         · simp only [upd_ne _ _ e] at hw'; exact h2 w' r' hw'
   exact this.2.2
 
-/-- So a load never fails on a half-written file. -/
-theorem load_never_torn {parse : Bytes → Option (List Dev)} {s s' : Sys}
-    (h : Inv (fun b => (parse b).isSome) s) (r : Reach (fun b => (parse b).isSome) s s') :
-    ∃ cache, load parse (s'.target.map s'.data) = .ok cache := by
+/-- `load` as it should be: a file with another version number is a failure, not an empty list. -/
+def load (parse : Parser) : Option Bytes → Load
+  | none => .ok []
+  | some b => match parse b with
+    | some (version, ds) => if version = 2 then .ok ds else .failed
+    | none => .failed
+
+/-- What this version of axectl writes. -/
+def Current (parse : Parser) (b : Bytes) : Prop := ∃ ds, parse b = some (2, ds)
+
+/-- So while every save writes the current version, a load never fails on a half-written file. It
+returns the devices the file lists, and an empty list only if the file is missing or lists none. -/
+theorem load_never_torn {parse : Parser} {s s' : Sys} (h : Inv (Current parse) s)
+    (r : Reach (Current parse) s s') :
+    ∃ cache, load parse (s'.target.map s'.data) = .ok cache ∧
+      ∀ i, s'.target = some i → parse (s'.data i) = some (2, cache) := by
   cases ht : s'.target with
-  | none => exact ⟨[], rfl⟩
+  | none => exact ⟨[], rfl, by simp⟩
   | some i =>
-    obtain ⟨ds, hd⟩ := Option.isSome_iff_exists.1 (target_always_complete h r ht)
-    exact ⟨ds, by simp [load, hd]⟩
+    obtain ⟨ds, hd⟩ := target_always_complete h r ht
+    exact ⟨ds, by simp [load, hd], fun j hj => Option.some.inj hj ▸ hd⟩
 
 /-- **Design constraint.** The temporary name must differ for each save. If two saves share one,
 the second truncates the first one's file just before it is renamed, and `devices.json` is empty
@@ -391,37 +445,131 @@ theorem retry_failure_is_not_empty {attempt : Nat → Load} (h : ∀ k, attempt 
   | zero => rfl
   | succ n ih => simp [loadRetry, ih, h]
 
+/-- A device whose answer could not be read keeps the type the cache has for its address. This is
+the target for A5, see `ListDiscover.lean`. -/
+def keepType (cache : List Dev) (d : Dev) : Dev :=
+  if d.type = .unknown then
+    match cache.find? (·.ip == d.ip) with
+    | some old => { d with type := old.type }
+    | none => d
+  else d
+
+theorem keepType_ip (cache : List Dev) (d : Dev) : (keepType cache d).ip = d.ip := by
+  unfold keepType; split <;> (try split) <;> rfl
+
+theorem keepType_online (cache : List Dev) (d : Dev) :
+    (keepType cache d).online = d.online := by
+  unfold keepType; split <;> (try split) <;> rfl
+
+theorem keepType_lastSeen (cache : List Dev) (d : Dev) :
+    (keepType cache d).lastSeen = d.lastSeen := by
+  unfold keepType; split <;> (try split) <;> rfl
+
+/-- One update of the list at time `now`: merge, then drop what was not seen for seven days. -/
+def update (now : Int) (cache found : List Dev) : List Dev :=
+  prune now (merge cache (found.map (keepType cache)))
+
 /-- The list discovery saves; `none` means it does not save, because the load failed. -/
-def discoverySaves (l : Load) (found : List Dev) : Option (List Dev) :=
+def discoverySaves (now : Int) (l : Load) (found : List Dev) : Option (List Dev) :=
   match l with
-  | .ok cache => some (merge cache found)
+  | .ok cache => some (update now cache found)
   | .failed => none
 
-theorem merge_keeps {cache found : List Dev} {ip : String} (h : ∃ d ∈ cache, d.ip = ip) :
-    ∃ d ∈ merge cache found, d.ip = ip := by
-  obtain ⟨d, hd, hip⟩ := h
-  by_cases hf : ∃ x ∈ found, x.ip = ip
-  · obtain ⟨x, hx, hxip⟩ := hf
-    exact ⟨x, List.mem_append.2 (.inr hx), hxip⟩
-  · refine ⟨d, List.mem_append.2 (.inl (List.mem_filter.2 ⟨hd, ?_⟩)), hip⟩
-    simp only [Bool.not_eq_true', List.any_eq_false, beq_iff_eq]
-    exact fun x hx e => hf ⟨x, hx, e.trans hip⟩
+/-- **A4 target.** A file with another version number is not overwritten. -/
+theorem unsupported_version_is_kept {parse : Parser} {b : Bytes} {version : Nat} {ds : List Dev}
+    (hp : parse b = some (version, ds)) (hv : version ≠ 2) (now : Int) (found : List Dev) :
+    load parse (some b) = .failed ∧ discoverySaves now (load parse (some b)) found = none := by
+  have : load parse (some b) = .failed := by simp [load, hp, hv]
+  exact ⟨this, by rw [this]; rfl⟩
 
-/-- **A4 target.** Discovery never forgets a device, whatever it finds and however the load
-went. -/
-theorem discovery_never_forgets {cache found : List Dev} {l : Load}
-    (hl : l = .ok cache ∨ l = .failed) {ip : String} (h : ∃ d ∈ cache, d.ip = ip) :
-    ∃ d ∈ (discoverySaves l found).getD cache, d.ip = ip := by
+/-- An address is in the updated list exactly if it was found now, or was cached and seen within
+the last seven days. -/
+theorem update_keeps_iff {now : Int} {cache found : List Dev}
+    (hf : ∀ d ∈ found, withinPruneWindow now d = true) {ip : String} :
+    (∃ d ∈ update now cache found, d.ip = ip) ↔
+      (∃ d ∈ found, d.ip = ip) ∨ ∃ d ∈ cache, d.ip = ip ∧ withinPruneWindow now d = true := by
+  constructor
+  · rintro ⟨d, hd, hip⟩
+    obtain ⟨hm, hw⟩ := List.mem_filter.1 hd
+    rcases List.mem_append.1 hm with hm | hm
+    · exact .inr ⟨d, (List.mem_filter.1 hm).1, hip, hw⟩
+    · obtain ⟨x, hx, rfl⟩ := List.mem_map.1 hm
+      exact .inl ⟨x, hx, (keepType_ip cache x).symm.trans hip⟩
+  · intro h
+    have new : ∀ x ∈ found, x.ip = ip → ∃ d ∈ update now cache found, d.ip = ip :=
+      fun x hx hxip => ⟨keepType cache x, List.mem_filter.2
+        ⟨List.mem_append.2 (.inr (List.mem_map.2 ⟨x, hx, rfl⟩)), by
+          simpa [withinPruneWindow, keepType_lastSeen] using hf x hx⟩,
+        (keepType_ip cache x).trans hxip⟩
+    by_cases hx : ∃ x ∈ found, x.ip = ip
+    · obtain ⟨x, hx, hxip⟩ := hx
+      exact new x hx hxip
+    · rcases h with ⟨x, h1, h2⟩ | ⟨d, hd, hip, hw⟩
+      · exact new x h1 h2
+      · refine ⟨d, List.mem_filter.2 ⟨List.mem_append.2 (.inl (List.mem_filter.2 ⟨hd, ?_⟩)), hw⟩,
+          hip⟩
+        simp only [List.any_map, Bool.not_eq_true', List.any_eq_false, Function.comp_apply,
+          keepType_ip, beq_iff_eq]
+        exact fun x hx' e => hx ⟨x, hx', e.trans hip⟩
+
+/-- **A4 target.** Discovery never forgets a device seen within the last seven days, whatever it
+finds and however the load went. Older entries are dropped on purpose, see
+`expired_entry_is_dropped`. `hf` holds because devices found have just been seen. -/
+theorem discovery_never_forgets {now : Int} {cache found : List Dev} {l : Load}
+    (hl : l = .ok cache ∨ l = .failed) (hf : ∀ d ∈ found, withinPruneWindow now d = true)
+    {ip : String} (h : ∃ d ∈ cache, d.ip = ip ∧ withinPruneWindow now d = true) :
+    ∃ d ∈ (discoverySaves now l found).getD cache, d.ip = ip := by
   rcases hl with rfl | rfl
-  · exact merge_keeps h
-  · exact h
+  · exact (update_keeps_iff hf).2 (.inr h)
+  · obtain ⟨d, hd, hip, _⟩ := h
+    exact ⟨d, hd, hip⟩
 
-/-- **A4 target.** If each process loads, merges and saves as one step under a lock on the file,
-no device is lost, for any number of processes in any order. -/
-theorem locked_updates_keep_devices {cache : List Dev} {ip : String} (h : ∃ d ∈ cache, d.ip = ip)
-    (updates : List (List Dev)) : ∃ d ∈ updates.foldl merge cache, d.ip = ip := by
+/-- **The limit of `discovery_never_forgets`.** A cached address that was last seen seven days ago
+or earlier, and is not found now, is gone after a discovery that could load the file. This is also
+what removes the old address of a miner that moved, if nothing else does (A3). -/
+theorem expired_entry_is_dropped {now : Int} {cache found : List Dev}
+    (hf : ∀ d ∈ found, withinPruneWindow now d = true) {ip : String}
+    (hn : ∀ d ∈ found, d.ip ≠ ip) (ho : ∀ d ∈ cache, d.ip = ip → d.lastSeen ≤ now - maxAge) :
+    ∃ saved, discoverySaves now (.ok cache) found = some saved ∧ ∀ d ∈ saved, d.ip ≠ ip := by
+  refine ⟨_, rfl, fun d hd hip => ?_⟩
+  rcases (update_keeps_iff hf).1 ⟨d, hd, hip⟩ with ⟨x, hx, h⟩ | ⟨x, hx, h, hw⟩
+  · exact hn x hx h
+  · have := ho x hx h
+    simp only [withinPruneWindow, decide_eq_true_eq] at hw
+    omega
+
+/-- **A4 target.** If each process loads, updates and saves as one step under a lock on the file, no
+device is lost, for any number of processes in any order, as long as the last update is less than
+seven days after the device was seen. An update is its time and the devices it found. -/
+theorem locked_updates_keep_devices {cache : List Dev} {ip : String} {last : Int}
+    (h : ∃ d ∈ cache, d.ip = ip ∧ withinPruneWindow last d = true)
+    (updates : List (Int × List Dev)) (ht : ∀ u ∈ updates, u.1 ≤ last)
+    (hf : ∀ u ∈ updates, ∀ d ∈ u.2, withinPruneWindow last d = true) :
+    ∃ d ∈ updates.foldl (fun cache u => update u.1 cache u.2) cache, d.ip = ip := by
+  have earlier : ∀ {now : Int} {d : Dev}, now ≤ last → withinPruneWindow last d = true →
+      withinPruneWindow now d = true := by
+    intro now d h1 h2
+    simp only [withinPruneWindow, decide_eq_true_eq] at h2 ⊢
+    omega
   induction updates generalizing cache with
-  | nil => exact h
-  | cons u us ih => exact ih (merge_keeps h)
+  | nil => obtain ⟨d, hd, hip, _⟩ := h; exact ⟨d, hd, hip⟩
+  | cons u us ih =>
+    refine ih ?_ (fun v hv => ht v (List.mem_cons_of_mem _ hv))
+      fun v hv => hf v (List.mem_cons_of_mem _ hv)
+    have hu := ht u List.mem_cons_self
+    have hfu := hf u List.mem_cons_self
+    by_cases hx : ∃ x ∈ u.2, x.ip = ip
+    · obtain ⟨x, hx, hxip⟩ := hx
+      have hw : withinPruneWindow last (keepType cache x) = true := by
+        simpa [withinPruneWindow, keepType_lastSeen] using hfu x hx
+      exact ⟨keepType cache x, List.mem_filter.2
+        ⟨List.mem_append.2 (.inr (List.mem_map.2 ⟨x, hx, rfl⟩)), earlier hu hw⟩,
+        (keepType_ip cache x).trans hxip, hw⟩
+    · obtain ⟨d, hd, hip, hw⟩ := h
+      refine ⟨d, List.mem_filter.2 ⟨List.mem_append.2 (.inl (List.mem_filter.2 ⟨hd, ?_⟩)),
+        earlier hu hw⟩, hip, hw⟩
+      simp only [List.any_map, Bool.not_eq_true', List.any_eq_false, Function.comp_apply,
+        keepType_ip, beq_iff_eq]
+      exact fun x hx' e => hx ⟨x, hx', e.trans hip⟩
 
 end Axectl.Spec.CacheFile

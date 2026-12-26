@@ -107,23 +107,26 @@ theorem empty_selection_ends_watch (c : Cfg) {cache : List Dev} (h : selected c 
 theorem unreadable_cache_ends_watch (c : Cfg) (r : Poll) (rest : List Round) :
     run c (⟨.failed, r⟩ :: rest) = ([], .failure) := rfl
 
-/-- What a round writes back, list.rs:332-350 and 750: only stats change. A failed poll leaves
-the cached status alone, `mark_device_probed` in cache.rs:183. -/
-def saved (c : Cfg) (cache : List Dev) (r : Poll) : List Dev :=
+/-- What a round at time `now` writes back, list.rs:332-350 and 750: only the stats and the time of
+a miner that answered change. A failed poll leaves the cached status and time alone,
+`mark_device_probed` in cache.rs:183. -/
+def saved (c : Cfg) (now : Int) (cache : List Dev) (r : Poll) : List Dev :=
   cache.map fun d => if wanted c.filter d && d.online then
     (match r d.ip with
-      | some t => { d with temp := some t }
+      | some t => { d with temp := some t, lastSeen := now }
       | none => d)
   else d
 
-/-- The rounds of a watch that is alone: each one loads what the one before it saved. -/
-def closedRounds (c : Cfg) : List Dev → List Poll → List Round
+/-- The rounds of a watch without `--discover` while no other process writes the file: each one
+loads what the one before it saved. A round is its time and its poll. `ListDiscover.lean` has the
+rounds with `--discover`, where the watch itself also rewrites the file through discovery. -/
+def closedRounds (c : Cfg) : List Dev → List (Int × Poll) → List Round
   | _, [] => []
-  | cache, r :: rs => ⟨.ok cache, r⟩ :: closedRounds c (saved c cache r) rs
+  | cache, (now, r) :: rs => ⟨.ok cache, r⟩ :: closedRounds c (saved c now cache r) rs
 
-theorem saved_keeps {c : Cfg} {cache : List Dev} {ip : String} (r : Poll)
+theorem saved_keeps {c : Cfg} {cache : List Dev} {ip : String} (now : Int) (r : Poll)
     (h : ∃ d ∈ cache, wanted c.filter d = true ∧ d.online = true ∧ d.ip = ip) :
-    ∃ d ∈ saved c cache r, wanted c.filter d = true ∧ d.online = true ∧ d.ip = ip := by
+    ∃ d ∈ saved c now cache r, wanted c.filter d = true ∧ d.online = true ∧ d.ip = ip := by
   obtain ⟨d, hd, hw, hon, hip⟩ := h
   refine ⟨_, List.mem_map.2 ⟨d, hd, rfl⟩, ?_⟩
   simp only [hw, hon, Bool.and_self, ite_true]
@@ -131,14 +134,16 @@ theorem saved_keeps {c : Cfg} {cache : List Dev} {ip : String} (r : Poll)
   · exact ⟨hw, rfl, hip⟩
   · exact ⟨hw, hon, hip⟩
 
-/-- **P1-5 for the second loop.** If nothing else writes the cache file, the watch survives any
-finite run of polls, failed ones included, and the next reading above the threshold raises the
-alert. -/
+/-- **P1-5 for the second loop, without `--discover`.** If in addition no other process writes the
+cache file, the watch survives any finite run of polls, failed ones included, and the next reading
+above the threshold raises the alert. With `--discover` this is false: see
+`ListDiscover.unread_info_ends_watch`. -/
 theorem list_alert_recovers_after_poll_failures {c : Cfg} {cache : List Dev} {ip : String}
     (h : ∃ d ∈ cache, wanted c.filter d = true ∧ d.online = true ∧ d.ip = ip)
-    (polls : List Poll) {r : Poll} {t : Int} (hr : r ip = some t) (ht : c.threshold < t) :
-    (run c (closedRounds c cache (polls ++ [r]))).2 = .running ∧
-    ∃ before last, (run c (closedRounds c cache (polls ++ [r]))).1 = before ++ [last] ∧
+    (polls : List (Int × Poll)) (now : Int) {r : Poll} {t : Int} (hr : r ip = some t)
+    (ht : c.threshold < t) :
+    (run c (closedRounds c cache (polls ++ [(now, r)]))).2 = .running ∧
+    ∃ before last, (run c (closedRounds c cache (polls ++ [(now, r)]))).1 = before ++ [last] ∧
       before.length = polls.length ∧ ip ∈ last := by
   have sel : ∀ cache, (∃ d ∈ cache, wanted c.filter d = true ∧ d.online = true ∧ d.ip = ip) →
       (selected c cache).isEmpty = false := by
@@ -155,9 +160,9 @@ theorem list_alert_recovers_after_poll_failures {c : Cfg} {cache : List Dev} {ip
       Bool.false_eq_true, ite_false, true_and]
     exact ⟨[], _, rfl, rfl, ha⟩
   | cons p ps ih =>
-    obtain ⟨h1, before, last, h2, h3, h4⟩ := ih (saved_keeps p h)
+    obtain ⟨h1, before, last, h2, h3, h4⟩ := ih (saved_keeps p.1 p.2 h)
     simp only [List.cons_append, closedRounds, run, sel cache h, Bool.false_eq_true, ite_false]
-    exact ⟨h1, alerts c cache p :: before, last, by rw [h2]; rfl, by simp [h3], h4⟩
+    exact ⟨h1, alerts c cache p.2 :: before, last, by rw [h2]; rfl, by simp [h3], h4⟩
 
 end Axectl.Rust.ListWatch
 

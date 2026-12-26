@@ -217,11 +217,16 @@ theorem any_model_name_is_nerdqaxe (model asic : Value) :
     mdnsType (fun _ _ => true) [("deviceModel", model), ("ASICModel", asic)] = .nerdqaxePlus := by
   simp [mdnsType, deviceType, detect, List.lookup]
 
+abbrev Serial := String
+
 structure Device where
   name : String
   ip : String
   type : DeviceType
   online : Bool
+  /-- The MAC address from the info answer, or `none` if mDNS discovery could not read that answer,
+  mdns.rs:235-239. -/
+  serial_number : Option Serial
   deriving DecidableEq
 
 /-! ## CLI targeting: `filter_devices`, bulk.rs:270 -/

@@ -11,6 +11,7 @@ import AxectlFormal.FanZero
 import AxectlFormal.LockOrder
 import AxectlFormal.ListWatch
 import AxectlFormal.CacheFile
+import AxectlFormal.ListDiscover
 import AxectlFormal.MdnsLeak
 import AxectlFormal.NameLookup
 import AxectlFormal.Redirect
