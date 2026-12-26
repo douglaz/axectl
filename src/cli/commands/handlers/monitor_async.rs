@@ -1,5 +1,5 @@
 use crate::api::{Device, DeviceStats, DeviceStatus, SwarmSummary};
-use crate::cache::{DeviceCache, get_cache_dir};
+use crate::cache::{DeviceCache, get_cache_dir, same_serial};
 use crate::cli::commands::handlers::discovery::perform_discovery;
 use crate::cli::commands::{DeviceFilterArg, OutputFormat};
 use crate::output::{
@@ -27,6 +27,9 @@ use tokio::sync::{RwLock, mpsc};
 use tokio::time::{interval, timeout};
 
 /// Shared state for the monitor
+///
+/// The monitor also shares a `DeviceCache` behind a lock of its own. A task that holds both locks
+/// must take the one of this state first, or two tasks can block each other for ever.
 #[derive(Debug, Clone)]
 pub struct MonitorState {
     pub devices: HashMap<String, Device>,
@@ -203,6 +206,7 @@ async fn monitor_async_impl(
     // Load initial cache
     let cache = Arc::new(RwLock::new(DeviceCache::load(cache_path)?));
     {
+        let mut state_guard = state.write().await;
         let cache_guard = cache.read().await;
         if !cache_guard.is_empty() && matches!(config.format, OutputFormat::Text) {
             print_info(
@@ -215,7 +219,6 @@ async fn monitor_async_impl(
         }
 
         // Initialize state with cached devices
-        let mut state_guard = state.write().await;
         let devices = if let Some(ref filter_arg) = config.type_filter {
             if config.all {
                 cache_guard.get_devices_by_filter(filter_arg.0)
@@ -335,18 +338,21 @@ where
                 let mut new_devices = Vec::new();
 
                 {
-                    let mut cache_guard = ctx.cache.write().await;
                     let state_guard = ctx.state.read().await;
+                    let mut cache_guard = ctx.cache.write().await;
+
+                    update_cache(&mut cache_guard, &ctx.cache_path_buf, |cache| {
+                        for device in &discovered {
+                            cache.update_device(device.clone());
+                        }
+                    });
 
                     for device in discovered {
                         if !state_guard.devices.contains_key(&device.ip_address) {
-                            new_devices.push(device.clone());
+                            // The cache may know the type of a device that could not be read.
+                            let cached = cache_guard.get_device(&device.ip_address);
+                            new_devices.push(cached.map_or(device, |c| c.device.clone()));
                         }
-                        cache_guard.update_device(device);
-                    }
-
-                    if let Err(e) = cache_guard.save(&ctx.cache_path_buf) {
-                        tracing::warn!("Failed to save cache after discovery: {e}");
                     }
                 }
 
@@ -377,6 +383,18 @@ where
     }
 }
 
+/// Change the cache file, and take over what it holds then. If the file cannot be used, only the
+/// copy in memory changes.
+fn update_cache(cache: &mut DeviceCache, cache_path: &Path, change: impl Fn(&mut DeviceCache)) {
+    match DeviceCache::update(cache_path, &change) {
+        Ok(saved) => *cache = saved,
+        Err(e) => {
+            tracing::warn!("Failed to save cache: {e:#}");
+            change(cache);
+        }
+    }
+}
+
 async fn handle_monitor_message(
     state: &Arc<RwLock<MonitorState>>,
     config: &AsyncMonitorConfig<'_>,
@@ -396,6 +414,10 @@ async fn handle_monitor_message(
                         config.color,
                     );
                 }
+                // A miner that got a new address is not at the old one any more.
+                state_guard
+                    .devices
+                    .retain(|_, known| !same_serial(known, &device));
                 state_guard
                     .devices
                     .insert(device.ip_address.clone(), device);
@@ -496,6 +518,7 @@ async fn poll_devices(
     .await;
 
     let mut alerts = Vec::new();
+    let mut polled = Vec::new();
     let mut state_guard = state.write().await;
     let mut cache_guard = cache.write().await;
     let MonitorState {
@@ -542,7 +565,7 @@ async fn poll_devices(
                     }
                 }
 
-                cache_guard.update_device_stats(ip, stats.clone());
+                polled.push((ip, Some(stats.clone())));
                 device.stats = Some(stats);
                 device.status = DeviceStatus::Online;
                 device.last_seen = Utc::now();
@@ -554,7 +577,7 @@ async fn poll_devices(
                 }
                 device.status = DeviceStatus::Offline;
                 device.stats = None;
-                cache_guard.mark_device_probed(ip, false);
+                polled.push((ip, None));
             }
         }
     }
@@ -562,9 +585,11 @@ async fn poll_devices(
     state_guard.alerts.extend(alerts.clone());
     state_guard.alert_count += alerts.len();
 
-    if let Err(e) = cache_guard.save(cache_path) {
-        tracing::warn!("Failed to save cache: {e}");
-    }
+    update_cache(&mut cache_guard, cache_path, |cache| {
+        for (ip, stats) in &polled {
+            cache.record_poll(ip, stats.as_ref());
+        }
+    });
     alerts
 }
 
@@ -855,6 +880,7 @@ mod tests {
     use super::*;
     use crate::api::DeviceType;
     use crate::api::fake_device::{FakeDevice, FakeFirmware, nerdqaxe_v1_0_info};
+    use anyhow::Context;
     use tempfile::tempdir;
 
     fn test_device(ip_address: &str) -> Device {
@@ -1043,5 +1069,97 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// The main task holds `state` and then needs `cache`. Discovery must not hold `cache` while
+    /// it waits for `state`.
+    #[tokio::test]
+    async fn discovery_does_not_hold_the_cache_while_waiting_for_the_state() -> Result<()> {
+        let dir = tempdir()?;
+        let state = test_state();
+        let cache = Arc::new(RwLock::new(DeviceCache::new()));
+        let (tx_discovery, mut rx) = mpsc::channel(10);
+        let (started_tx, mut started_rx) = mpsc::channel(1);
+        let finish = Arc::new(tokio::sync::Notify::new());
+
+        let handle = tokio::spawn(run_discovery_loop(
+            DiscoveryLoopContext {
+                discover_interval: 60,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                state: state.clone(),
+                cache: cache.clone(),
+                tx_discovery,
+                network: None,
+                no_mdns: true,
+                color: false,
+                cache_path_buf: dir.path().to_path_buf(),
+            },
+            {
+                let finish = finish.clone();
+                move |_network, _no_mdns, _cache_path, _color| {
+                    let (started_tx, finish) = (started_tx.clone(), finish.clone());
+                    async move {
+                        started_tx.send(()).await?;
+                        finish.notified().await;
+                        Ok(vec![test_device("192.168.1.10")])
+                    }
+                }
+            },
+        ));
+
+        started_rx.recv().await;
+        let state_guard = state.write().await;
+        finish.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let cache_guard = timeout(Duration::from_secs(1), cache.write()).await;
+        assert!(cache_guard.is_ok(), "discovery holds the cache lock");
+
+        drop(cache_guard);
+        drop(state_guard);
+        assert!(timeout(Duration::from_secs(5), rx.recv()).await?.is_some());
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poll_keeps_devices_another_process_saved() -> Result<()> {
+        let dir = tempdir()?;
+        let fake = FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::NerdQaxeV1_0).await?;
+        let state = test_state();
+        state
+            .write()
+            .await
+            .devices
+            .insert(fake.address.clone(), test_device(&fake.address));
+        let mut on_disk = DeviceCache::new();
+        on_disk.add_device(test_device(&fake.address));
+        on_disk.save(dir.path())?;
+        let cache = Arc::new(RwLock::new(DeviceCache::load(dir.path())?));
+        on_disk.add_device(test_device("192.168.1.12"));
+        on_disk.save(dir.path())?;
+
+        update_and_display(&state, &cache, dir.path(), &alert_config(false)).await?;
+
+        let saved = DeviceCache::load(dir.path())?;
+        assert!(saved.get_device("192.168.1.12").is_some());
+        let polled = saved.get_device(&fake.address).context("polled device")?;
+        assert!(polled.device.stats.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn moved_miner_is_not_polled_at_its_old_address() {
+        let state = test_state();
+        for ip in ["192.168.1.13", "192.168.1.14"] {
+            let mut device = test_device(ip);
+            device.serial_number = Some("AA:BB".to_string());
+            let message = MonitorMessage::NewDevices(vec![device]);
+            handle_monitor_message(&state, &alert_config(false), message).await;
+        }
+        let state_guard = state.read().await;
+        assert_eq!(
+            state_guard.devices.keys().collect::<Vec<_>>(),
+            ["192.168.1.14"]
+        );
     }
 }

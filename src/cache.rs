@@ -1,11 +1,18 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
-use crate::api::{Device, DeviceFilter, DeviceStats, DeviceStatus};
+use crate::api::{Device, DeviceFilter, DeviceStats, DeviceStatus, DeviceType};
+
+const CACHE_FILE: &str = "devices.json";
+const LOCK_FILE: &str = "devices.json.lock";
+const CACHE_VERSION: u32 = 2;
 
 /// Get the default cache directory for axectl
 ///
@@ -60,8 +67,16 @@ pub struct CachedDevice {
     pub last_probed: DateTime<Utc>,
 }
 
+/// Whether both devices report the same serial number. An unknown one is equal to nothing.
+pub(crate) fn same_serial(a: &Device, b: &Device) -> bool {
+    match (&a.serial_number, &b.serial_number) {
+        (Some(a), Some(b)) => a == b && !a.is_empty(),
+        _ => false,
+    }
+}
+
 /// Device cache file structure
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceCache {
     pub version: u32,
     pub last_updated: DateTime<Utc>,
@@ -72,26 +87,31 @@ impl DeviceCache {
     /// Create a new empty cache
     pub fn new() -> Self {
         Self {
-            version: 2,
+            version: CACHE_VERSION,
             last_updated: Utc::now(),
             devices: HashMap::new(),
         }
     }
 
     /// Load cache from directory
+    ///
+    /// No file is an empty cache. A file that cannot be read, or has another version, is an error,
+    /// so that nobody takes it for an empty list and saves over it.
     pub fn load(cache_dir: &Path) -> Result<Self> {
-        let cache_file = cache_dir.join("devices.json");
+        let cache_file = cache_dir.join(CACHE_FILE);
 
-        if !cache_file.exists() {
-            return Ok(Self::new());
-        }
-
-        let content = fs::read_to_string(&cache_file).with_context(|| {
-            format!(
-                "Failed to read cache file: {path}",
-                path = cache_file.display()
-            )
-        })?;
+        let content = match fs::read_to_string(&cache_file) {
+            Ok(content) => content,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::new()),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to read cache file: {path}",
+                        path = cache_file.display()
+                    )
+                });
+            }
+        };
 
         let cache: DeviceCache = serde_json::from_str(&content).with_context(|| {
             format!(
@@ -100,21 +120,20 @@ impl DeviceCache {
             )
         })?;
 
-        // Only support version 2
-        if cache.version != 2 {
-            tracing::warn!(
-                "Unsupported cache version {}, starting fresh",
-                cache.version
-            );
-            return Ok(Self::new());
-        }
+        ensure!(
+            cache.version == CACHE_VERSION,
+            "Unsupported version {version} of cache file {path}. The file is left as it is; \
+             move it away to start with an empty device list",
+            version = cache.version,
+            path = cache_file.display()
+        );
 
         Ok(cache)
     }
 
-    /// Save cache to directory
-    pub fn save(&self, cache_dir: &Path) -> Result<()> {
-        // Create cache directory if it doesn't exist
+    /// Load the cache file, change it and save it, as one step under a lock that every axectl
+    /// process takes. Returns what was saved. If the file cannot be loaded, it is left as it is.
+    pub fn update(cache_dir: &Path, change: impl FnOnce(&mut Self)) -> Result<Self> {
         fs::create_dir_all(cache_dir).with_context(|| {
             format!(
                 "Failed to create cache directory: {path}",
@@ -122,17 +141,50 @@ impl DeviceCache {
             )
         })?;
 
-        let cache_file = cache_dir.join("devices.json");
+        // A file of its own, because each save puts a new file in the place of the cache file.
+        let lock_path = cache_dir.join(LOCK_FILE);
+        let lock_context = || format!("Failed to lock {path}", path = lock_path.display());
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .with_context(lock_context)?;
+        lock.lock().with_context(lock_context)?;
 
+        let mut cache = Self::load(cache_dir)?;
+        change(&mut cache);
+        cache.replace_file(cache_dir)?;
+        Ok(cache)
+        // The lock is released here, when `lock` is closed.
+    }
+
+    /// Write a new file and rename it to the cache file, so readers always find a complete one.
+    fn replace_file(&self, cache_dir: &Path) -> Result<()> {
         let content = serde_json::to_string_pretty(self).context("Failed to serialize cache")?;
+        let cache_file = cache_dir.join(CACHE_FILE);
+        let temp_file = cache_dir.join(format!(".{CACHE_FILE}.{id}.tmp", id = Uuid::new_v4()));
 
-        fs::write(&cache_file, content).with_context(|| {
+        let written =
+            fs::write(&temp_file, content).and_then(|()| fs::rename(&temp_file, &cache_file));
+        if written.is_err()
+            && let Err(e) = fs::remove_file(&temp_file)
+        {
+            tracing::debug!("Failed to remove temporary cache file: {e}");
+        }
+        written.with_context(|| {
             format!(
                 "Failed to write cache file: {path}",
                 path = cache_file.display()
             )
-        })?;
+        })
+    }
 
+    /// Replace the saved cache with this one, unless the saved one cannot be loaded.
+    ///
+    /// This drops what other processes saved in between; use `update` to change devices.
+    pub fn save(&self, cache_dir: &Path) -> Result<()> {
+        Self::update(cache_dir, |cache| *cache = self.clone())?;
         Ok(())
     }
 
@@ -148,17 +200,37 @@ impl DeviceCache {
         self.last_updated = Utc::now();
     }
 
-    /// Update existing device info
+    /// Store a device that was just found
+    ///
+    /// It replaces the entry at its address, and any entry of the same miner at an older address.
     pub fn update_device(&mut self, mut device: Device) {
+        self.devices
+            .retain(|ip, cached| *ip == device.ip_address || !same_serial(&cached.device, &device));
+
         if let Some(cached) = self.devices.get_mut(&device.ip_address) {
             // Preserve discovered_at time
             device.discovered_at = cached.device.discovered_at;
+            // A device whose info could not be read is still the one known at this address.
+            if device.device_type == DeviceType::Unknown {
+                device.device_type = cached.device.device_type;
+            }
+            if device.serial_number.is_none() {
+                device.serial_number = cached.device.serial_number.take();
+            }
             cached.device = device;
             cached.last_probed = Utc::now();
         } else {
             self.add_device(device);
         }
         self.last_updated = Utc::now();
+    }
+
+    /// Record a poll of a device: its statistics, or `None` if it did not answer
+    pub fn record_poll(&mut self, ip_address: &str, stats: Option<&DeviceStats>) {
+        match stats {
+            Some(stats) => self.update_device_stats(ip_address, stats.clone()),
+            None => self.mark_device_probed(ip_address, false),
+        }
     }
 
     /// Update device stats
@@ -209,20 +281,30 @@ impl DeviceCache {
     }
 
     /// Find device by name or IP
-    pub fn find_device(&self, identifier: &str) -> Option<Device> {
-        // Try IP address first
-        if let Some(cached) = self.devices.get(identifier) {
-            return Some(cached.device.clone());
+    ///
+    /// An address matches addresses only, never a device that has it as its name. A name that
+    /// several devices share is an error, because it does not say which one is meant.
+    pub fn find_device(&self, identifier: &str) -> Result<Option<Device>> {
+        if identifier.parse::<IpAddr>().is_ok() || identifier.parse::<SocketAddr>().is_ok() {
+            return Ok(self.get_device(identifier).map(|c| c.device.clone()));
         }
 
-        // Try name match
-        for cached in self.devices.values() {
-            if cached.device.name == identifier {
-                return Some(cached.device.clone());
-            }
+        let mut matches: Vec<&Device> = self
+            .devices
+            .values()
+            .map(|cached| &cached.device)
+            .filter(|device| device.name == identifier)
+            .collect();
+        if matches.len() > 1 {
+            matches.sort_by(|a, b| a.ip_address.cmp(&b.ip_address));
+            let addresses: Vec<&str> = matches.iter().map(|d| d.ip_address.as_str()).collect();
+            bail!(
+                "{count} devices are named '{identifier}', nothing was sent. Use an address: {addresses}",
+                count = matches.len(),
+                addresses = addresses.join(", ")
+            );
         }
-
-        None
+        Ok(matches.first().map(|device| (*device).clone()))
     }
 
     /// Get all devices
@@ -412,5 +494,124 @@ mod tests {
         assert_eq!(cache.devices.len(), 1);
         assert!(cache.get_device("192.168.1.101").is_some());
         assert!(cache.get_device("192.168.1.100").is_none());
+    }
+
+    fn found(name: &str, ip_address: &str, serial_number: Option<&str>) -> Device {
+        Device {
+            name: name.to_string(),
+            ip_address: ip_address.to_string(),
+            device_type: DeviceType::BitaxeGamma,
+            serial_number: serial_number.map(str::to_string),
+            status: DeviceStatus::Online,
+            discovered_at: Utc::now(),
+            last_seen: Utc::now(),
+            stats: None,
+        }
+    }
+
+    #[test]
+    fn test_moved_miner_replaces_only_its_own_old_entry() {
+        let mut cache = DeviceCache::new();
+        cache.update_device(found("moved", "10.0.0.1", Some("AA")));
+        cache.update_device(found("other", "10.0.0.2", Some("BB")));
+        cache.update_device(found("unread", "10.0.0.3", None));
+        cache.update_device(found("blank", "10.0.0.4", Some("")));
+
+        cache.update_device(found("moved", "10.0.0.5", Some("AA")));
+        // Unknown serial numbers are not equal to each other.
+        cache.update_device(found("unread too", "10.0.0.6", None));
+        cache.update_device(found("blank too", "10.0.0.7", Some("")));
+
+        let mut ips = cache.get_known_ips();
+        ips.sort();
+        assert_eq!(
+            ips,
+            ["2", "3", "4", "5", "6", "7"].map(|n| format!("10.0.0.{n}"))
+        );
+    }
+
+    #[test]
+    fn test_unread_info_keeps_the_known_type_and_serial_number() -> Result<()> {
+        let mut cache = DeviceCache::new();
+        cache.update_device(found("miner", "10.0.0.1", Some("AA")));
+
+        let mut unread = found("miner.local.", "10.0.0.1", None);
+        unread.device_type = DeviceType::Unknown;
+        cache.update_device(unread);
+        let cached = cache.get_device("10.0.0.1").context("still cached")?;
+        assert_eq!(cached.device.device_type, DeviceType::BitaxeGamma);
+        assert_eq!(cached.device.serial_number.as_deref(), Some("AA"));
+
+        // Another board that says what it is does replace it.
+        let mut other = found("other", "10.0.0.1", Some("BB"));
+        other.device_type = DeviceType::NerdqaxePlus;
+        cache.update_device(other);
+        let cached = cache.get_device("10.0.0.1").context("still cached")?;
+        assert_eq!(cached.device.device_type, DeviceType::NerdqaxePlus);
+        assert_eq!(cached.device.serial_number.as_deref(), Some("BB"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_unusable_file_is_an_error_and_is_not_overwritten() -> Result<()> {
+        let version_3 = r#"{"version": 3, "last_updated": "2026-01-01T00:00:00Z", "devices": {}}"#;
+        for content in ["", r#"{"version": 2, "dev"#, version_3] {
+            let dir = TempDir::new()?;
+            let file = dir.path().join("devices.json");
+            fs::write(&file, content)?;
+
+            assert!(DeviceCache::load(dir.path()).is_err(), "{content}");
+            assert!(DeviceCache::new().save(dir.path()).is_err(), "{content}");
+            assert_eq!(fs::read_to_string(&file)?, content);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_save_does_not_disturb_a_reader() -> Result<()> {
+        use std::io::Read;
+
+        let dir = TempDir::new()?;
+        let mut cache = DeviceCache::new();
+        cache.add_device(found("miner", "10.0.0.1", None));
+        cache.save(dir.path())?;
+        let before = fs::read_to_string(dir.path().join("devices.json"))?;
+
+        let mut reader = fs::File::open(dir.path().join("devices.json"))?;
+        DeviceCache::new().save(dir.path())?;
+        let mut read = String::new();
+        reader.read_to_string(&mut read)?;
+        assert_eq!(read, before);
+        assert!(DeviceCache::load(dir.path())?.is_empty());
+
+        // No temporary file is left behind.
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir.path())? {
+            names.push(entry?.file_name());
+        }
+        names.sort();
+        assert_eq!(names, ["devices.json", "devices.json.lock"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_save_waits_for_the_lock_of_another_process() -> Result<()> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new()?;
+        let lock = fs::File::create(dir.path().join("devices.json.lock"))?;
+        lock.lock()?;
+
+        let (tx, rx) = mpsc::channel();
+        let path = dir.path().to_path_buf();
+        std::thread::spawn(move || tx.send(DeviceCache::new().save(&path)));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(!dir.path().join("devices.json").exists());
+
+        lock.unlock()?;
+        rx.recv_timeout(Duration::from_secs(10))??;
+        assert!(dir.path().join("devices.json").exists());
+        Ok(())
     }
 }

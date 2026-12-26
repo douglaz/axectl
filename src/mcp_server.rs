@@ -158,9 +158,8 @@ impl AxectlMcpServer {
     /// Client for a cached device, by name or IP address.
     fn client_for(&self, device_id: &str) -> Result<AxeOsClient> {
         let cache_dir = get_cache_dir(self.config.cache_dir.as_deref())?;
-        let cache = DeviceCache::load(cache_dir.as_ref()).unwrap_or_default();
-        let device = cache
-            .find_device(device_id)
+        let device = DeviceCache::load(cache_dir.as_ref())?
+            .find_device(device_id)?
             .with_context(|| format!("Device not found: {device_id}"))?;
         AxeOsClient::new(&device.ip_address)
     }
@@ -289,7 +288,10 @@ impl AxectlMcpServer {
             }
         };
 
-        let cache = DeviceCache::load(cache_dir.as_ref()).unwrap_or_default();
+        let cache = match DeviceCache::load(cache_dir.as_ref()) {
+            Ok(cache) => cache,
+            Err(e) => return error_result(format!("Error: {e:#}")),
+        };
 
         // Get devices based on filter
         let mut devices = if let Some(filter_type) = device_type {

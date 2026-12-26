@@ -40,10 +40,10 @@ pub async fn control(
     let cache_path_ref = cache_path.as_ref();
 
     // Load cache to find device
-    let cache = DeviceCache::load(cache_path_ref).unwrap_or_else(|_| DeviceCache::new());
+    let cache = DeviceCache::load(cache_path_ref)?;
 
     // Find the device
-    let device_info = if let Some(dev) = cache.find_device(&device) {
+    let device_info = if let Some(dev) = cache.find_device(&device)? {
         dev
     } else {
         match format {
@@ -60,12 +60,9 @@ pub async fn control(
                 print_info("Use 'axectl list' to see available devices", color);
             }
         }
-        // A settings write that reached no device must not exit as a success.
-        if matches!(
-            action,
-            ControlAction::SetFanSpeed { .. } | ControlAction::UpdateSettings { .. }
-        ) {
-            bail!("No settings were written");
+        // A change that reached no device must not exit as a success.
+        if !matches!(action, ControlAction::WifiScan | ControlAction::ShowConfig) {
+            bail!("Nothing was sent");
         }
         return Ok(());
     };
@@ -127,24 +124,10 @@ pub async fn control(
             }
         }
         ControlAction::UpdateFirmware { firmware } => {
-            print_info(
-                &format!(
-                    "Updating firmware on {} from {}",
-                    device_info.name, firmware
-                ),
-                color,
-            );
-            client.update_firmware(&firmware).await
+            return client.update_firmware(&firmware).await.map(|_| ());
         }
         ControlAction::UpdateAxeOs { axeos } => {
-            print_info(
-                &format!(
-                    "Updating AxeOS on {name} from {axeos}",
-                    name = device_info.name
-                ),
-                color,
-            );
-            client.update_axeos(&axeos).await
+            return client.update_axeos(&axeos).await.map(|_| ());
         }
         ControlAction::ShowConfig => {
             // Get the full system info which contains all configuration
@@ -223,4 +206,63 @@ pub async fn control(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::fake_device::{FakeDevice, FakeFirmware, nerdqaxe_v1_0_info};
+    use crate::api::{DeviceStatus, DeviceType};
+    use crate::cache::DeviceCache;
+
+    async fn restart(target: &str, dir: &Path) -> Result<()> {
+        let target = target.to_string();
+        let format = OutputFormat::Json;
+        control(target, ControlAction::Restart, format, false, Some(dir)).await
+    }
+
+    #[tokio::test]
+    async fn test_restart_needs_one_clear_target() -> Result<()> {
+        let mut fakes = Vec::new();
+        let mut cache = DeviceCache::new();
+        // Two miners share a name, and the name of the third is an address nobody has.
+        for name in ["miner", "miner", "192.0.2.1", "single"] {
+            let fake = FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::NerdQaxeV1_0).await?;
+            cache.add_device(Device {
+                name: name.to_string(),
+                ip_address: fake.address.clone(),
+                device_type: DeviceType::NerdqaxePlus,
+                serial_number: None,
+                status: DeviceStatus::Online,
+                discovered_at: chrono::Utc::now(),
+                last_seen: chrono::Utc::now(),
+                stats: None,
+            });
+            fakes.push(fake);
+        }
+        let dir = tempfile::tempdir()?;
+        cache.save(dir.path())?;
+        let restarts = || {
+            fakes
+                .iter()
+                .map(FakeDevice::restarts)
+                .collect::<Result<Vec<_>>>()
+        };
+
+        assert!(restart("miner", dir.path()).await.is_err());
+        assert!(restart("192.0.2.1", dir.path()).await.is_err());
+        assert_eq!(restarts()?, [0, 0, 0, 0]);
+
+        restart("single", dir.path()).await?;
+        restart(&fakes[0].address, dir.path()).await?;
+        assert_eq!(restarts()?, [1, 0, 0, 1]);
+
+        // An unreadable cache is not an empty one.
+        std::fs::write(dir.path().join("devices.json"), "{")?;
+        match restart("single", dir.path()).await {
+            Ok(()) => bail!("an unreadable cache was reported as success"),
+            Err(e) => assert!(e.to_string().contains("Failed to parse"), "{e}"),
+        }
+        Ok(())
+    }
 }
