@@ -12,11 +12,12 @@ mkdir "$T/stubs" "$T/www"
 # Like curl: without -f, a missing file is a 404 page and exit code 0.
 cat > "$T/stubs/curl" <<'STUB'
 #!/usr/bin/env bash
-fail=0 out=/dev/stdout url=
+fail=0 out=/dev/stdout url= limit=
 while (( $# )); do
     case "$1" in
         -o) out="$2"; shift ;;
         --connect-timeout) shift ;;
+        --max-time) limit="$2"; shift ;;
         -*) [[ "$1" != *f* ]] || fail=1 ;;
         *) url="$1" ;;
     esac
@@ -24,6 +25,7 @@ while (( $# )); do
 done
 file="$WWW/${url##*/}"
 echo "${url##*/}" >> "$LOG"
+[[ "$limit" =~ ^[1-9][0-9]*$ ]] || echo "no time limit" >> "$LOG"
 if [[ -f "$file" ]]; then
     cat "$file" > "$out"
 elif (( fail )); then
@@ -41,7 +43,20 @@ cat > "$T/stubs/tar" <<STUB
 echo tar >> "\$LOG"
 exec "$(command -v tar)" "\$@"
 STUB
+# Kills the updating process right after rename number $KILL_AFTER_MV
+cat > "$T/stubs/mv" <<STUB
+#!/usr/bin/env bash
+echo mv >> "\$LOG"
+"$(command -v mv)" "\$@" || exit
+[[ "\$(grep -cx mv "\$LOG")" != "\${KILL_AFTER_MV:-}" ]] || kill -9 "\$PPID"
+STUB
 chmod +x "$T"/stubs/*
+# The commands that axectl.sh needs, without flock, as on macOS
+mkdir "$T/no-flock"
+for tool in bash basename cat chmod cmp cut date dirname env find grep gzip head jq ln mkdir \
+    mktemp mv rm rmdir sed sh sha256sum sleep timeout tr; do
+    ln -s "$(command -v "$tool")" "$T/no-flock/$tool"
+done
 export WWW="$T/www" LOG="$T/log"
 
 # Publish a build that prints $1, always under the tag latest-master
@@ -65,7 +80,7 @@ make_check_due() { rm -f "${T:?}/bin/.axectl.last_check" "${T:?}/bin/.axectl.nex
 run() {
     : > "$LOG"
     status=0
-    output=$(PATH="$T/stubs:$PATH" AXECTL_INSTALL_DIR="$T/bin" \
+    output=$(PATH="$T/stubs:${TOOLS:-$PATH}" AXECTL_INSTALL_DIR="$T/bin" \
         timeout 20 bash "$T/wrapper/axectl.sh" list 2>"$T/err") || status=$?
 }
 
@@ -86,6 +101,7 @@ not() { ! "$@"; }
 
 publish v1; fresh_install_dir; run
 check "installs a first binary" runs v1
+check "gives every download a time limit" not fetched "no time limit"
 make_check_due; run
 check "keeps running an unchanged build" runs v1
 check "does not download an unchanged build again" not fetched "$ASSET"
@@ -112,6 +128,9 @@ check "refuses a first install on a checksum mismatch" refuses
 publish v3; : > "$WWW/checksums.txt"; fresh_install_dir; run
 check "refuses an archive without a published checksum" refuses
 
+publish v3; sed -i 's/$/ /' "$WWW/checksums.txt"; fresh_install_dir; run
+check "refuses a checksum for a file name with a trailing space" refuses
+
 publish v3; mv "$WWW/$ASSET" "$T/hidden"; fresh_install_dir; run
 check "fails on HTTP 404 for the archive" refuses
 mv "$T/hidden" "$WWW/$ASSET"; mv "$WWW/checksums.txt" "$T/hidden"; fresh_install_dir; run
@@ -123,6 +142,46 @@ check "runs the installed binary when the release is unreachable" runs v3
 run
 check "does not retry at once after a failed check" not fetched checksums.txt
 check "leaves no temporary files" not compgen -G "$T/bin/.update.*"
+
+# If the binary and its digest could differ, the script would take v5 for v4 when v4 is
+# published again, and would never replace it.
+mv "$T/offline" "$WWW"
+for step in 1 2 3; do
+    publish v4; cp -r "$WWW" "$T/v4"; fresh_install_dir; run
+    publish v5; make_check_due; KILL_AFTER_MV=$step run
+    check "still runs after a kill at rename $step" eval 'runs v4 || runs v5'
+    rm -r "${WWW:?}"; mv "$T/v4" "$WWW"; make_check_due; run
+    check "has the published build after a kill at rename $step" runs v4
+done
+
+fresh_install_dir; run; publish v5; make_check_due; run
+check "keeps only the installed build" eval '[[ "$(ls "$T/bin/.axectl.releases" | wc -l)" == 1 ]]'
+
+publish v6; make_check_due
+exec 8> "$T/bin/.axectl.lock"; flock 8; run 8>&-; exec 8>&-
+check "runs the installed binary during another update" runs v5
+check "does not update during another update" not fetched checksums.txt
+run
+check "updates once the other update has ended" runs v6
+
+TOOLS="$T/no-flock"
+publish v7; make_check_due; mkdir "$T/bin/.axectl.lock.d"; run
+check "runs the installed binary during another update, without flock" runs v6
+check "does not update during another update, without flock" not fetched checksums.txt
+touch -d '1 hour ago' "$T/bin/.axectl.lock.d"; run
+check "removes the lock of a killed update, without flock" runs v7
+check "releases the lock, without flock" not test -e "$T/bin/.axectl.lock.d"
+
+for TOOLS in "$PATH" "$T/no-flock"; do
+    fresh_install_dir
+    for i in 1 2 3 4; do
+        (run; runs v7) & pids[i]=$!
+    done
+    ended=0
+    for pid in "${pids[@]}"; do wait "$pid" || ended=1; done
+    check "completes simultaneous first runs" test "$ended" == 0
+done
+TOOLS=
 
 fresh_install_dir; mkdir "$T/bin"; mv "$T/wrapper/axectl.sh" "$T/bin/axectl"
 ln -s "$T/bin/axectl" "$T/wrapper/axectl.sh"; run

@@ -7,9 +7,13 @@ BINARY_NAME="axectl"
 DEFAULT_INSTALL_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/${BINARY_NAME}/bin"
 INSTALL_DIR="${AXECTL_INSTALL_DIR:-${DEFAULT_INSTALL_DIR}}"
 INSTALLED_BINARY="${INSTALL_DIR}/${BINARY_NAME}"
-# SHA-256 of the release archive the installed binary came from. The release tag
-# cannot tell builds apart: latest-master keeps its name when it is rebuilt.
-DIGEST_FILE="${INSTALL_DIR}/.${BINARY_NAME}.sha256"
+# Each build is in a folder named after the SHA-256 of its release archive, and the
+# installed binary is a symlink into it. One rename changes both, so they always match.
+# The release tag cannot tell builds apart: latest-master keeps its name when it is rebuilt.
+RELEASES_DIR="${INSTALL_DIR}/.${BINARY_NAME}.releases"
+LOCK_FILE="${INSTALL_DIR}/.${BINARY_NAME}.lock"
+# Exit status of update_binary when another process is updating
+LOCKED=75
 # Time of the next update check, in seconds since the epoch
 NEXT_CHECK_FILE="${INSTALL_DIR}/.${BINARY_NAME}.next_check"
 # Determine script directory (only available when run as a file, not via stdin)
@@ -26,9 +30,10 @@ fail() {
     exit 1
 }
 
+# fetch MAX_SECONDS CURL_ARGS...
 # -f: the body of an HTTP error page must never pass for a download
 fetch() {
-    curl -fsSL --connect-timeout 10 "$@"
+    curl -fsSL --connect-timeout 10 --max-time "$@"
 }
 
 sha256_of() {
@@ -72,7 +77,7 @@ detect_platform() {
 # Get latest release version from GitHub
 get_latest_version() {
     # Get the latest release (including pre-releases since they pass CI)
-    local releases=$(fetch "https://api.github.com/repos/$REPO/releases" 2>/dev/null)
+    local releases=$(fetch 15 "https://api.github.com/repos/$REPO/releases" 2>/dev/null)
     
     # Check if jq is available for proper JSON parsing
     if command -v jq >/dev/null 2>&1; then
@@ -109,15 +114,30 @@ would_overwrite_wrapper() {
     [[ "$target_path" -ef "$SCRIPT_PATH" ]]
 }
 
-# Print the digest that checksums file $1 gives for release file $2
+# Print the digest that checksums file $1 gives for release file $2. A line of
+# sha256sum is the digest, a space, a space or "*", and the exact file name.
 published_digest() {
-    local digest name
-    while read -r digest name; do
-        if [[ "${name#\*}" == "$2" ]]; then
-            echo "$digest"
+    local line
+    while IFS= read -r line; do
+        if [[ "${line:64}" == "  $2" || "${line:64}" == " *$2" ]]; then
+            echo "${line:0:64}"
             return
         fi
     done < "$1"
+}
+
+# Take the update lock without waiting. flock ends with the process that holds it.
+# macOS has no flock: there, a lock folder that is too old for a running update
+# (see the fetch limits) was left by a killed one.
+try_lock() {
+    if command -v flock >/dev/null 2>&1; then
+        flock -n 9
+        return
+    fi
+    if [[ -n "$(find "${LOCK_FILE}.d" -prune -mmin +10 2>/dev/null)" ]]; then
+        rmdir "${LOCK_FILE}.d" 2>/dev/null || true
+    fi
+    mkdir "${LOCK_FILE}.d" 2>/dev/null
 }
 
 # Install the latest release, unless the installed binary came from the same archive.
@@ -131,44 +151,69 @@ update_binary() (
         exe=".exe"
     fi
     asset="${BINARY_NAME}-${platform}.${ext}"
+
+    mkdir -p "$RELEASES_DIR" || fail "Cannot create ${RELEASES_DIR}"
+    exec 9> "$LOCK_FILE" || fail "Cannot write to ${INSTALL_DIR}"
+    tries=0
+    until try_lock; do
+        # Only a first install has to wait for the other process
+        if [[ -f "$INSTALLED_BINARY" ]]; then
+            exit "$LOCKED"
+        fi
+        (( ++tries < 120 )) || fail "Another process is still installing ${BINARY_NAME}"
+        sleep 1
+    done
+    work_dir=""
+    trap 'rm -rf ${work_dir:+"$work_dir"}; rmdir "${LOCK_FILE}.d" 2>/dev/null || true' EXIT
+    # Inside the install directory, so that every mv is an atomic rename
+    work_dir=$(mktemp -d "${INSTALL_DIR}/.update.XXXXXX") || fail "Cannot write to ${INSTALL_DIR}"
+
     version=$(get_latest_version)
     base_url="https://github.com/${REPO}/releases/download/${version}"
-
-    mkdir -p "$INSTALL_DIR" || fail "Cannot create ${INSTALL_DIR}"
-    # Inside the install directory, so that the final mv is atomic
-    work_dir=$(mktemp -d "${INSTALL_DIR}/.update.XXXXXX") || fail "Cannot write to ${INSTALL_DIR}"
-    trap 'rm -rf "${work_dir:?}"' EXIT
-
-    fetch -o "${work_dir}/checksums.txt" "${base_url}/checksums.txt" \
+    fetch 15 -o "${work_dir}/checksums.txt" "${base_url}/checksums.txt" \
         || fail "Failed to download the checksums of ${BINARY_NAME} ${version}"
     expected=$(published_digest "${work_dir}/checksums.txt" "$asset")
     [[ "$expected" =~ ^[0-9a-f]{64}$ ]] \
         || fail "${BINARY_NAME} ${version} has no SHA-256 checksum for ${asset}"
 
-    if [[ -f "$INSTALLED_BINARY" && "$(cat "$DIGEST_FILE" 2>/dev/null)" == "$expected" ]]; then
+    release_dir="${RELEASES_DIR}/${expected}"
+    release_binary="${release_dir}/${BINARY_NAME}"
+    # cmp: Git Bash on Windows makes a copy instead of a symlink
+    if [[ "$INSTALLED_BINARY" -ef "$release_binary" ]] \
+        || cmp -s "$INSTALLED_BINARY" "$release_binary" 2>/dev/null; then
         exit 0
     fi
 
-    echo "Downloading ${BINARY_NAME} ${version} for ${platform}..." >&2
-    fetch -o "${work_dir}/${asset}" "${base_url}/${asset}" || fail "Failed to download ${asset}"
-    actual=$(sha256_of "${work_dir}/${asset}") || fail "Cannot compute the SHA-256 checksum of ${asset}"
-    [[ "$actual" == "$expected" ]] \
-        || fail "Checksum mismatch for ${asset}: expected ${expected}, got ${actual}. It was not installed."
+    if [[ ! -f "$release_binary" ]]; then
+        echo "Downloading ${BINARY_NAME} ${version} for ${platform}..." >&2
+        fetch 60 -o "${work_dir}/${asset}" "${base_url}/${asset}" || fail "Failed to download ${asset}"
+        actual=$(sha256_of "${work_dir}/${asset}") || fail "Cannot compute the SHA-256 checksum of ${asset}"
+        [[ "$actual" == "$expected" ]] \
+            || fail "Checksum mismatch for ${asset}: expected ${expected}, got ${actual}. It was not installed."
 
-    if [[ "$ext" == "zip" ]]; then
-        unzip -q "${work_dir}/${asset}" -d "$work_dir" || fail "Cannot extract ${asset}"
-    else
-        tar -xzf "${work_dir}/${asset}" -C "$work_dir" || fail "Cannot extract ${asset}"
+        if [[ "$ext" == "zip" ]]; then
+            unzip -q "${work_dir}/${asset}" -d "$work_dir" || fail "Cannot extract ${asset}"
+        else
+            tar -xzf "${work_dir}/${asset}" -C "$work_dir" || fail "Cannot extract ${asset}"
+        fi
+
+        # The archive holds one platform directory (e.g. linux-x86_64/)
+        new_binary="${work_dir}/${platform}/${BINARY_NAME}${exe}"
+        [[ -f "$new_binary" ]] || fail "Binary not found in ${asset}"
+        chmod +x "$new_binary" || fail "Cannot make ${BINARY_NAME} executable"
+        mkdir "${work_dir}/release" && mv "$new_binary" "${work_dir}/release/${BINARY_NAME}" \
+            && rm -rf "${release_dir:?}" && mv "${work_dir}/release" "$release_dir" \
+            || fail "Cannot install to ${release_dir}"
     fi
 
-    # The archive holds one platform directory (e.g. linux-x86_64/)
-    new_binary="${work_dir}/${platform}/${BINARY_NAME}${exe}"
-    [[ -f "$new_binary" ]] || fail "Binary not found in ${asset}"
-    chmod +x "$new_binary" || fail "Cannot make ${BINARY_NAME} executable"
-    mv -f "$new_binary" "$INSTALLED_BINARY" || fail "Cannot install to ${INSTALLED_BINARY}"
-    # Written last: if this is interrupted, the next check installs again
-    echo "$expected" > "$DIGEST_FILE" || fail "Cannot write ${DIGEST_FILE}"
+    # The only step that changes what is installed
+    (cd "$INSTALL_DIR" && ln -s "${release_binary#"${INSTALL_DIR}/"}" "${work_dir##*/}.link") \
+        && mv -f "${work_dir}.link" "$INSTALLED_BINARY" \
+        || { rm -f "${work_dir}.link"; fail "Cannot install to ${INSTALLED_BINARY}"; }
 
+    for old in "$RELEASES_DIR"/*; do
+        [[ "$old" == "$release_dir" ]] || rm -rf "${old:?}" || true
+    done
     echo "${BINARY_NAME} ${version} installed successfully" >&2
 )
 
@@ -211,8 +256,12 @@ main() {
     platform=$(detect_platform)
 
     if update_check_due; then
-        if update_binary "$platform"; then
+        local update_status=0
+        update_binary "$platform" || update_status=$?
+        if (( update_status == 0 )); then
             schedule_next_check 86400
+        elif (( update_status == LOCKED )); then
+            echo "Another process is updating ${BINARY_NAME}. Running the installed version." >&2
         elif [[ -f "$INSTALLED_BINARY" ]]; then
             # Miners must stay controllable without internet access
             schedule_next_check 3600
