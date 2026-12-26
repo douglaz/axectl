@@ -26,18 +26,18 @@ jobs:
     name: Build Linux Binaries
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    
+
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-    
+
     - name: Install Nix
       uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       with:
         extra_nix_config: |
           experimental-features = nix-command flakes
-    
+
     - name: Cache Cargo registry
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -48,21 +48,21 @@ jobs:
         key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: |
           cargo-registry-${{ runner.os }}-
-    
+
     - name: Build x86_64 Linux
       run: |
         nix develop -c cargo build --locked --release
         mkdir -p artifacts/linux-x86_64
         cp target/x86_64-unknown-linux-musl/release/axectl artifacts/linux-x86_64/axectl
         chmod +x artifacts/linux-x86_64/axectl
-    
+
     - name: Create checksums
       run: |
         cd artifacts
         for dir in */; do
           (cd "$dir" && sha256sum axectl > axectl.sha256)
         done
-    
+
     - name: Create tarball archives
       run: |
         cd artifacts
@@ -70,7 +70,7 @@ jobs:
           dirname="${dir%/}"
           tar czf "axectl-${dirname}.tar.gz" "$dirname"
         done
-    
+
     - name: Upload artifacts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -127,18 +127,18 @@ jobs:
     name: Build macOS Binaries
     runs-on: macos-latest
     timeout-minutes: 60
-    
+
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-    
+
     - name: Install Rust
       uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: stable
         targets: x86_64-apple-darwin,aarch64-apple-darwin
-    
+
     - name: Cache Cargo registry
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -149,28 +149,28 @@ jobs:
         key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: |
           cargo-registry-${{ runner.os }}-
-    
+
     - name: Build x86_64 macOS
       run: |
         cargo build --locked --release --target x86_64-apple-darwin
         mkdir -p artifacts/macos-x86_64
         cp target/x86_64-apple-darwin/release/axectl artifacts/macos-x86_64/axectl
         chmod +x artifacts/macos-x86_64/axectl
-    
+
     - name: Build ARM64 macOS (Apple Silicon)
       run: |
         cargo build --locked --release --target aarch64-apple-darwin
         mkdir -p artifacts/macos-aarch64
         cp target/aarch64-apple-darwin/release/axectl artifacts/macos-aarch64/axectl
         chmod +x artifacts/macos-aarch64/axectl
-    
+
     - name: Create checksums
       run: |
         cd artifacts
         for dir in */; do
           (cd "$dir" && shasum -a 256 axectl > axectl.sha256)
         done
-    
+
     - name: Create tarball archives
       run: |
         cd artifacts
@@ -178,7 +178,7 @@ jobs:
           dirname="${dir%/}"
           tar czf "axectl-${dirname}.tar.gz" "$dirname"
         done
-    
+
     - name: Upload artifacts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -190,18 +190,18 @@ jobs:
     name: Build Windows Binaries
     runs-on: windows-latest
     timeout-minutes: 60
-    
+
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-    
+
     - name: Install Rust
       uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: stable
         targets: x86_64-pc-windows-msvc
-    
+
     - name: Cache Cargo registry
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -212,13 +212,13 @@ jobs:
         key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: |
           cargo-registry-${{ runner.os }}-
-    
+
     - name: Build x86_64 Windows
       run: |
         cargo build --locked --release --target x86_64-pc-windows-msvc
         New-Item -ItemType Directory -Force -Path artifacts/windows-x86_64
         Copy-Item target/x86_64-pc-windows-msvc/release/axectl.exe artifacts/windows-x86_64/axectl.exe
-    
+
     - name: Create checksums
       shell: powershell
       run: |
@@ -229,7 +229,7 @@ jobs:
           "$($hash.Hash.ToLower())  axectl.exe" | Out-File -Encoding ASCII axectl.sha256
           cd ..
         }
-    
+
     - name: Create ZIP archives
       shell: powershell
       run: |
@@ -237,7 +237,7 @@ jobs:
         Get-ChildItem -Directory | ForEach-Object {
           Compress-Archive -Path $_.FullName -DestinationPath "axectl-$($_.Name).zip"
         }
-    
+
     - name: Upload artifacts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -253,7 +253,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    
+
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -280,79 +280,79 @@ jobs:
       run: |
         cat > release-notes.md << EOF
         ## axectl Latest Build (master branch)
-        
+
         **Build Date:** $(date -u +'%Y-%m-%d %H:%M:%S UTC')
         **Commit:** ${GITHUB_SHA}
-        
+
         ### Available Binaries
-        
+
         #### Linux
         - \`axectl-linux-x86_64.tar.gz\` - Static musl binary for x86_64
         - \`axectl-linux-aarch64.tar.gz\` - Static musl binary for ARM64 (such as a Raspberry Pi with a 64-bit OS)
-        
+
         #### macOS
         - \`axectl-macos-x86_64.tar.gz\` - Intel Mac binary
         - \`axectl-macos-aarch64.tar.gz\` - Apple Silicon (M1/M2/M3) binary
-        
+
         #### Windows
         - \`axectl-windows-x86_64.zip\` - Windows 64-bit executable
-        
+
         ### Installation
-        
+
         #### Quick Install (Using Bootstrap Script)
-        
+
         Download and use \`axectl.sh\` for automatic installation and updates:
-        
+
         \`\`\`bash
         curl -fL https://github.com/douglaz/axectl/releases/download/latest-master/axectl.sh -o axectl.sh
         chmod +x axectl.sh
         ./axectl.sh --help
         \`\`\`
-        
+
         The bootstrap script will:
         - Automatically detect your platform
         - Download the appropriate binary and verify its SHA-256 checksum
         - Extract and install to \`~/.local/share/axectl/bin\`
         - Check for a new build once a day
         - Use local builds when available (for development)
-        
+
         If your \`axectl.sh\` is from before December 2026, download it again: older copies
         never updated the installed binary and did not verify downloads.
-        
+
         #### Manual Installation
-        
+
         1. Download the appropriate binary for your platform
         2. Extract the archive
         3. Make the binary executable (Linux/macOS): \`chmod +x axectl\`
         4. Optionally move to your PATH: \`sudo mv axectl /usr/local/bin/\`
-        
+
         ### Verify Checksums
-        
+
         \`checksums.txt\` has the SHA-256 checksum of every file above.
-        
+
         \`\`\`bash
         # Linux
         sha256sum --check --ignore-missing checksums.txt
-        
+
         # macOS: compare the output with checksums.txt
         shasum -a 256 axectl-macos-*.tar.gz
-        
+
         # Windows (PowerShell): compare the output with checksums.txt
         Get-FileHash axectl-windows-x86_64.zip -Algorithm SHA256
         \`\`\`
-        
+
         ### Features
-        
+
         - **Auto-Discovery**: mDNS and network scanning for AxeOS devices
         - **Device Monitoring**: Real-time hashrate, temperature, and power metrics
         - **Device Control**: Fan speed, restart, and configuration management
         - **Multi-Device Support**: Bitaxe and NerdQAxe compatibility
         - **JSON Output**: Machine-readable format for automation
-        
+
         ---
         *This is an automated build from the master branch. For stable releases, see the Releases page.*
         EOF
-    
+
     # Everything is uploaded to a draft first, so the old release goes away only when
     # the new one is complete.
     - name: Publish release
