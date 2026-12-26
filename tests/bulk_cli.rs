@@ -101,3 +101,41 @@ fn test_updates_are_refused() -> Result<()> {
     ota.assert();
     Ok(())
 }
+
+/// Every control command for a device that is not in the cache exits non-zero, also those that only
+/// read, and still prints one JSON document.
+#[test]
+fn test_control_of_unknown_device_fails() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let url = "http://127.0.0.1/x.bin";
+    let mut succeeded = Vec::new();
+    for action in [
+        &["wifi-scan"][..],
+        &["show-config"],
+        &["restart"],
+        &["set-fan-speed", "50"],
+        &["update-settings", r#"{"frequency": 525}"#],
+        &["update-firmware", url],
+        &["update-axe-os", url],
+    ] {
+        for format in ["json", "text"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_axectl"))
+                .args(["--format", format, "--no-color", "--cache-dir"])
+                .arg(dir.path())
+                .args(["control", "missing"])
+                .args(action)
+                .output()?;
+            if output.status.success() {
+                succeeded.push((action[0], format));
+            }
+            if format == "json" {
+                let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+                    .with_context(|| format!("{action:?} prints one JSON document"))?;
+                assert_eq!(json["success"], false);
+                assert_eq!(json["error"], "Device not found: missing");
+            }
+        }
+    }
+    assert_eq!(succeeded, [], "these exited 0");
+    Ok(())
+}

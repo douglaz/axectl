@@ -67,12 +67,15 @@ pub struct CachedDevice {
     pub last_probed: DateTime<Utc>,
 }
 
+/// The serial number of a device without surrounding whitespace. A blank one is unknown.
+fn known_serial(device: &Device) -> Option<&str> {
+    let serial = device.serial_number.as_deref()?.trim();
+    (!serial.is_empty()).then_some(serial)
+}
+
 /// Whether both devices report the same serial number. An unknown one is equal to nothing.
 pub(crate) fn same_serial(a: &Device, b: &Device) -> bool {
-    match (&a.serial_number, &b.serial_number) {
-        (Some(a), Some(b)) => a == b && !a.is_empty(),
-        _ => false,
-    }
+    known_serial(a).is_some_and(|serial| known_serial(b) == Some(serial))
 }
 
 /// Device cache file structure
@@ -214,7 +217,7 @@ impl DeviceCache {
             if device.device_type == DeviceType::Unknown {
                 device.device_type = cached.device.device_type;
             }
-            if device.serial_number.is_none() {
+            if known_serial(&device).is_none() {
                 device.serial_number = cached.device.serial_number.take();
             }
             cached.device = device;
@@ -528,6 +531,28 @@ mod tests {
             ips,
             ["2", "3", "4", "5", "6", "7"].map(|n| format!("10.0.0.{n}"))
         );
+    }
+
+    #[test]
+    fn test_whitespace_is_not_a_serial_number() -> Result<()> {
+        let mut cache = DeviceCache::new();
+        cache.update_device(found("first", "10.0.0.1", Some("   ")));
+        cache.update_device(found("second", "10.0.0.2", Some("   ")));
+        cache.update_device(found("third", "10.0.0.3", Some("\t")));
+        cache.update_device(found("fourth", "10.0.0.4", Some("\t")));
+        assert_eq!(cache.device_count(), 4);
+
+        // Whitespace around a serial number does not make it another one.
+        cache.update_device(found("first", "10.0.0.1", Some("AA")));
+        cache.update_device(found("first", "10.0.0.5", Some(" AA\n")));
+        assert!(cache.get_device("10.0.0.1").is_none());
+
+        // A blank one does not replace the known one.
+        cache.update_device(found("second", "10.0.0.2", Some("BB")));
+        cache.update_device(found("second", "10.0.0.2", Some("   ")));
+        let cached = cache.get_device("10.0.0.2").context("still cached")?;
+        assert_eq!(cached.device.serial_number.as_deref(), Some("BB"));
+        Ok(())
     }
 
     #[test]

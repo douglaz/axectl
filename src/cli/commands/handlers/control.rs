@@ -60,11 +60,8 @@ pub async fn control(
                 print_info("Use 'axectl list' to see available devices", color);
             }
         }
-        // A change that reached no device must not exit as a success.
-        if !matches!(action, ControlAction::WifiScan | ControlAction::ShowConfig) {
-            bail!("Nothing was sent");
-        }
-        return Ok(());
+        // A command that reached no device must not exit as a success.
+        bail!("Nothing was sent");
     };
 
     let client = AxeOsClient::with_timeout(&device_info.ip_address, Duration::from_secs(60))?;
