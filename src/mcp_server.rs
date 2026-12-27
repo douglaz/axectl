@@ -70,7 +70,7 @@ pub struct GetDeviceConfigRequest {
 pub struct SetFanSpeedRequest {
     #[schemars(description = "Device name or IP address")]
     pub device: String,
-    #[schemars(description = "Fan speed percentage (0-100)")]
+    #[schemars(description = "Fan speed percentage (20-100)")]
     pub speed: u8,
 }
 
@@ -108,7 +108,7 @@ pub struct BulkRestartRequest {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct BulkSetFanSpeedRequest {
-    #[schemars(description = "Fan speed percentage (0-100)")]
+    #[schemars(description = "Fan speed percentage (20-100)")]
     pub speed: u8,
     #[schemars(description = "Device type filter")]
     pub device_type: Option<String>,
@@ -368,8 +368,8 @@ impl AxectlMcpServer {
         &self,
         SetFanSpeedRequest { device, speed }: SetFanSpeedRequest,
     ) -> CallToolResult {
-        if speed > 100 {
-            return error_result("Fan speed must be between 0 and 100");
+        if let Err(e) = SettingsUpdate::fan_speed(speed) {
+            return error_result(e.to_string());
         }
 
         let client = match self.client_for(&device) {
@@ -478,8 +478,8 @@ impl AxectlMcpServer {
             all,
         }: BulkSetFanSpeedRequest,
     ) -> CallToolResult {
-        if speed > 100 {
-            return error_result("Fan speed must be between 0 and 100");
+        if let Err(e) = SettingsUpdate::fan_speed(speed) {
+            return error_result(e.to_string());
         }
 
         let (devices, mut results) =
@@ -703,7 +703,7 @@ impl ServerHandler for AxectlMcpServer {
                         },
                         "speed": {
                             "type": "integer",
-                            "description": "Fan speed percentage (0-100)"
+                            "description": "Fan speed percentage (20-100)"
                         }
                     },
                     "required": ["device", "speed"]
@@ -785,7 +785,7 @@ impl ServerHandler for AxectlMcpServer {
                     "properties": {
                         "speed": {
                             "type": "integer",
-                            "description": "Fan speed percentage (0-100)"
+                            "description": "Fan speed percentage (20-100)"
                         },
                         "device_type": {
                             "type": "string",

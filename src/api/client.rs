@@ -440,7 +440,7 @@ mod tests {
             let client = AxeOsClient::new("http://example.com").unwrap();
             let result = client.set_fan_speed(150).await.unwrap();
             assert!(!result.success);
-            assert!(result.message.contains("must be between 0 and 100"));
+            assert!(result.message.contains("must be between 20 and 100"));
         });
     }
 

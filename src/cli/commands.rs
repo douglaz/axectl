@@ -194,7 +194,7 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum ControlAction {
-    /// Switch to manual fan control at a percentage (0-100), checked by reading it back
+    /// Switch to manual fan control at a percentage (20-100), checked by reading it back
     SetFanSpeed {
         speed: u8,
         /// Restart the device after it applies the change
@@ -256,7 +256,7 @@ pub enum BulkAction {
 
     /// Switch selected devices to manual fan control at a percentage, checked by reading it back
     SetFanSpeed {
-        /// Fan speed percentage (0-100)
+        /// Fan speed percentage (20-100)
         speed: u8,
         /// Filter by device type (can be specified multiple times)
         #[arg(long = "device-type", value_name = "TYPE")]

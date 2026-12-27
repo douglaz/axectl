@@ -164,10 +164,10 @@ const INTEGER_KEYS: &[(&str, u64, u64)] = &[
     // mV
     ("coreVoltage", 900, 1300),
     // percent
-    ("fanspeed", 0, 100),
-    ("manualFanSpeed", 0, 100),
-    ("minFanSpeed", 0, 100),
-    ("manualSpeed", 0, 100),
+    ("fanspeed", MIN_FAN_PERCENT, 100),
+    ("manualFanSpeed", MIN_FAN_PERCENT, 100),
+    ("minFanSpeed", MIN_FAN_PERCENT, 100),
+    ("manualSpeed", MIN_FAN_PERCENT, 100),
     // °C at which the firmware shuts the miner down
     ("overheat_temp", 40, 85),
     ("overheatTemp", 40, 85),
@@ -176,6 +176,10 @@ const INTEGER_KEYS: &[(&str, u64, u64)] = &[
     ("pidTargetTemp", 35, 75),
     ("targetTemp", 35, 75),
 ];
+
+/// Lowest fan percentage axectl sends. Many 4-wire fans stall below about 20 %. That is a rule of
+/// thumb, not a value measured on these boards.
+const MIN_FAN_PERCENT: u64 = 20;
 
 /// ASIC frequencies axectl sends, in MHz.
 const FREQUENCY_MHZ: std::ops::RangeInclusive<f64> = 50.0..=1000.0;
@@ -298,6 +302,13 @@ impl SettingsUpdate {
         if fan_keys > 1 {
             problems.push("give the manual fan speed once ('fanspeed' or 'manualFanSpeed')".into());
         }
+        // Otherwise the fan runs at whatever speed the device has stored, which can be 0.
+        let manual = object
+            .get("autofanspeed")
+            .is_some_and(|v| v == &json!(0) || v == &json!(false));
+        if manual && fan_keys == 0 {
+            problems.push("manual fan control (autofanspeed 0) also needs 'fanspeed'".into());
+        }
         if !problems.is_empty() {
             bail!(
                 "Refusing settings, nothing was sent:\n  - {list}\nSetting names are the firmware's own, for example stratumURL, stratumPort, stratumUser, stratumPassword, fallbackStratumURL, ssid, wifiPass, hostname, frequency, coreVoltage, fanspeed, autofanspeed.",
@@ -326,8 +337,8 @@ impl SettingsUpdate {
     /// Switch to manual fan control at a fixed percentage.
     pub fn fan_speed(percent: u8) -> Result<Self> {
         ensure!(
-            percent <= 100,
-            "Fan speed must be between 0 and 100 percent"
+            (MIN_FAN_PERCENT..=100).contains(&u64::from(percent)),
+            "Fan speed must be between {MIN_FAN_PERCENT} and 100 percent"
         );
         let mut values = SettingsMap::new();
         values.insert("autofanspeed".to_string(), json!(0));
@@ -1063,6 +1074,14 @@ mod tests {
             r#"{"pidTargetTemp": 86}"#,
             r#"{"pidP": -1}"#,
             r#"{"minFanSpeed": 101}"#,
+            // A stopped or stalled fan
+            r#"{"fanspeed": 0}"#,
+            r#"{"manualFanSpeed": 19}"#,
+            r#"{"minFanSpeed": 0}"#,
+            r#"{"fans": [{"manualSpeed": 0}]}"#,
+            // Manual control at whatever speed the device has stored, which can be 0
+            r#"{"autofanspeed": 0}"#,
+            r#"{"autofanspeed": false, "frequency": 525}"#,
             r#"{"fans": []}"#,
             r#"{"fans": [{"overheatTemp": 9999, "manualSpeed": 0}]}"#,
             r#"{"fans": [{"overheatTemp": 70}, {"manualSpeed": 101}]}"#,
@@ -1156,7 +1175,10 @@ mod tests {
         assert_eq!(nerdqaxe_body, json!({"autofanspeed": 0, "fanspeed": 55}));
         let axeos_body = update.patch_body(&axeos_pools_info());
         assert_eq!(axeos_body, json!({"autofanspeed": 0, "manualFanSpeed": 55}));
-        assert!(SettingsUpdate::fan_speed(101).is_err());
+        for percent in [0, 19, 101] {
+            assert!(SettingsUpdate::fan_speed(percent).is_err(), "{percent}");
+        }
+        SettingsUpdate::fan_speed(20)?;
         Ok(())
     }
 

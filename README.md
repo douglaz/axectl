@@ -115,10 +115,12 @@ every miner as its own worker.
 |---|---|
 | `coreVoltage` | 900-1300 mV |
 | `frequency` | 50-1000 MHz |
+| Fan speed, also the minimum for automatic control | 20-100 % |
 | Overheat limit | 40-85 °C |
 | Fan target temperature | 35-75 °C |
 
 These limits are the same for every board, so an accepted value can still be too high for yours.
+`autofanspeed` 0 (manual control) needs a `fanspeed` in the same change.
 Set `fallbackStratumURL` to `""` to turn the fallback pool off.
 
 Each device is reported as `updated`, `not applied (device ignored it)` or `error`.
