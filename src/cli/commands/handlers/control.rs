@@ -3,7 +3,7 @@ use super::write_report::{DeviceWrite, finish};
 use crate::api::{AxeOsClient, Device, SettingsUpdate, SystemInfoResponse};
 use crate::cli::commands::{ControlAction, OutputFormat};
 use crate::output::print_json;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::path::Path;
 use std::time::Duration;
 
@@ -142,6 +142,7 @@ pub async fn control(
         }
     };
 
+    let succeeded = matches!(&result, Ok(command_result) if command_result.success);
     match result {
         Ok(command_result) => match format {
             OutputFormat::Json => {
@@ -202,6 +203,7 @@ pub async fn control(
         },
     }
 
+    ensure!(succeeded, "The device did not carry out the command");
     Ok(())
 }
 

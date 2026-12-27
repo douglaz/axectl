@@ -113,3 +113,18 @@ fn test_oversized_answers_are_refused() -> Result<()> {
     assert!(text(&output).contains("larger than"), "{}", text(&output));
     Ok(())
 }
+
+#[test]
+fn test_refused_restart_exits_non_zero() -> Result<()> {
+    let server = miner(&info(json!({})));
+    let cache = cache("m", server.host_with_port())?;
+    for format in ["text", "json"] {
+        let output = axectl(&cache, &["--format", format, "control", "m", "restart"])?;
+        assert!(!output.status.success(), "{format}: {}", text(&output));
+        if format == "json" {
+            let json: Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(json["success"], false);
+        }
+    }
+    Ok(())
+}
