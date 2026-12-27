@@ -63,6 +63,8 @@ pub async fn perform_discovery(
         net_utils::auto_detect_network()?
     };
 
+    net_utils::ensure_scannable(&target_network)?;
+
     let network_info = net_utils::get_network_info(&target_network);
     print_info(
         &format!(

@@ -61,7 +61,8 @@ axectl list                                        # known devices with live sta
 axectl monitor --temp-alert 75 --hashrate-alert 10 # watch continuously, with alerts
 ```
 
-`discover` uses mDNS and a network scan. Give it a range with `--network 192.168.1.0/24`. Found
+`discover` uses mDNS and a network scan. Give it a range with `--network 192.168.1.0/24`. Only
+private networks up to a /16 are scanned, never public addresses. Found
 devices are kept in the cache directory of your platform, or in the one you set with `--cache-dir`:
 
 | Platform | Default directory |

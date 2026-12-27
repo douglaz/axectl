@@ -128,3 +128,14 @@ fn test_refused_restart_exits_non_zero() -> Result<()> {
     }
     Ok(())
 }
+
+/// The refusal comes before anything is sent. TEST-NET-1 stands for a public network.
+#[test]
+fn test_public_networks_are_not_scanned() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let args = ["discover", "--no-mdns", "--network", "192.0.2.0/30"];
+    let output = axectl(&dir, &args)?;
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(text(&output).contains("Refusing to scan"));
+    Ok(())
+}

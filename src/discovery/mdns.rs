@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use crate::api::{AxeOsClient, Device, DeviceStatus, DeviceType, clean_text};
+use crate::discovery::network::is_local_ip;
 
 /// The one mDNS daemon of this process. A daemon is a thread with sockets of its own that dropping
 /// the handle does not stop, so discoveries share it and take turns.
@@ -199,6 +200,7 @@ impl MdnsDiscovery {
                             // ScopedIp's Display implementation outputs a valid IP address string
                             scoped_ip.to_string().parse::<IpAddr>().ok()
                         })
+                        .filter(is_local_ip)
                         .collect(),
                     port: info.get_port(),
                     service_type: info.get_fullname().to_string(),

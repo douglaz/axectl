@@ -2,6 +2,7 @@ use crate::api::{Device, DeviceStats, DeviceStatus, SwarmSummary};
 use crate::cache::{DeviceCache, get_cache_dir, same_serial};
 use crate::cli::commands::handlers::discovery::perform_discovery;
 use crate::cli::commands::{DeviceFilterArg, OutputFormat};
+use crate::discovery::network::{ensure_scannable, parse_network};
 use crate::output::{
     ColoredTemperature, format_hashrate, format_power, format_table, format_uptime, print_info,
     print_json, print_success, print_warning,
@@ -202,6 +203,13 @@ async fn monitor_async_impl(
         alert_count: 0,
         previous_hashrates: HashMap::new(),
     }));
+
+    // Refuse a bad range here: background discovery only logs its errors.
+    if config.discover
+        && let Some(network) = &config.network
+    {
+        ensure_scannable(&parse_network(network)?)?;
+    }
 
     // Load initial cache
     let cache = Arc::new(RwLock::new(DeviceCache::load(cache_path)?));
