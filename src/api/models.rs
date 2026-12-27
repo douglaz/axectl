@@ -602,6 +602,34 @@ pub enum DetectedDeviceType {
     Unknown,
 }
 
+/// Replace the characters with which text from the network could control a terminal or reorder
+/// what it shows.
+pub fn clean_text(text: &str) -> String {
+    text.replace(
+        |c: char| {
+            c.is_control()
+                || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        },
+        "\u{fffd}",
+    )
+}
+
+fn clean_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = clean_text(text),
+        Value::Array(items) => items.iter_mut().for_each(clean_strings),
+        Value::Object(fields) => fields.values_mut().for_each(clean_strings),
+        _ => {}
+    }
+}
+
+/// Parse JSON that holds text from a device, with `clean_text` applied to every string value.
+pub fn parse_untrusted_json<T: serde::de::DeserializeOwned>(json: &str) -> Result<T> {
+    let mut value: Value = serde_json::from_str(json)?;
+    clean_strings(&mut value);
+    Ok(serde_json::from_value(value)?)
+}
+
 /// Unified device response that can handle different device types
 #[derive(Debug, Clone)]
 pub enum DeviceResponse {
@@ -612,16 +640,17 @@ pub enum DeviceResponse {
 impl DeviceResponse {
     /// Parse a raw JSON response into the appropriate device response
     pub fn from_json(json: &str) -> Result<Self> {
-        let value: Value = serde_json::from_str(json)?;
+        let value: Value = parse_untrusted_json(json)?;
         let device_type = detect_device_type(&value);
 
         match device_type {
             DetectedDeviceType::Bitaxe => {
-                let response: super::bitaxe::BitaxeInfoResponse = serde_json::from_str(json)?;
+                let response: super::bitaxe::BitaxeInfoResponse = serde_json::from_value(value)?;
                 Ok(DeviceResponse::Bitaxe(response))
             }
             DetectedDeviceType::NerdQaxe => {
-                let response: super::nerdqaxe::NerdQaxeInfoResponse = serde_json::from_str(json)?;
+                let response: super::nerdqaxe::NerdQaxeInfoResponse =
+                    serde_json::from_value(value)?;
                 Ok(DeviceResponse::NerdQaxe(response))
             }
             DetectedDeviceType::Unknown => Err(anyhow!(

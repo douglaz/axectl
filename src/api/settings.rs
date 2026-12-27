@@ -16,7 +16,7 @@ use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::models::CommandResult;
+use super::models::{CommandResult, clean_text};
 
 /// A JSON object of firmware setting names to values.
 pub type SettingsMap = Map<String, Value>;
@@ -880,8 +880,8 @@ impl FieldCheck {
 
 fn display_value(value: &Value) -> String {
     match value {
-        Value::String(s) => format!("'{s}'"),
-        other => other.to_string(),
+        Value::String(s) => format!("'{s}'", s = clean_text(s)),
+        other => clean_text(&other.to_string()),
     }
 }
 

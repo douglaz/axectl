@@ -1,5 +1,5 @@
-use anyhow::{Context, Result, anyhow, bail};
-use reqwest::{Client, ClientBuilder, redirect::Policy};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use reqwest::{Client, ClientBuilder, Response, redirect::Policy};
 use std::time::Duration;
 use url::Url;
 
@@ -9,10 +9,38 @@ use super::settings::{FieldResult, SettingsUpdate, WriteOutcome};
 /// Attempts for reads around a settings write, and for reading back a value that settles late.
 const REQUEST_ATTEMPTS: u32 = 3;
 
+/// Far above any real answer, and small enough that a rogue host cannot exhaust the memory.
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
 /// The update endpoints take the image itself as the request body. axectl used to send them a
 /// JSON object with the URL, which a device can write to flash in place of the image.
 pub const OTA_REFUSED: &str = "Firmware and AxeOS updates are not supported, nothing was sent: \
      axectl cannot upload an image yet. Use the web page of the device instead";
+
+/// Read an answer of limited size.
+async fn read_body(mut response: Response) -> Result<String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("Failed to read the answer of the device")?
+    {
+        ensure!(
+            body.len() + chunk.len() <= MAX_RESPONSE_BYTES,
+            "The answer of the device is larger than {MAX_RESPONSE_BYTES} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The start of an error answer, safe to print.
+async fn error_text(response: Response) -> String {
+    match read_body(response).await {
+        Ok(body) => clean_text(&body).chars().take(200).collect(),
+        Err(e) => e.to_string(),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AxeOsClient {
@@ -71,154 +99,56 @@ impl AxeOsClient {
         }
     }
 
-    // Get system information with device type detection
-    pub async fn get_system_info(&self) -> Result<SystemInfoResponse> {
-        let url = format!("{}/api/system/info", self.base_url);
-
+    /// The body of a successful answer to a GET request.
+    async fn get(&self, path: &str) -> Result<String> {
         let response = self
             .client
-            .get(&url)
+            .get(format!("{base}{path}", base = self.base_url))
             .send()
             .await
             .context("Failed to send request to device")?;
+        let status = response.status();
+        ensure!(status.is_success(), "HTTP error: {status}");
+        read_body(response).await
+    }
 
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
+    async fn get_device(&self) -> Result<DeviceResponse> {
+        DeviceResponse::from_json(&self.get("/api/system/info").await?)
+            .context("Failed to parse device response")
+    }
 
-        let json_text = response
-            .text()
-            .await
-            .context("Failed to get response text")?;
-
-        // Parse using device detection
-        let device_response =
-            DeviceResponse::from_json(&json_text).context("Failed to parse device response")?;
-
-        Ok(device_response.to_unified_info())
+    // Get system information with device type detection
+    pub async fn get_system_info(&self) -> Result<SystemInfoResponse> {
+        Ok(self.get_device().await?.to_unified_info())
     }
 
     /// Get complete device info with proper device type detection
     pub async fn get_complete_device_info(&self) -> Result<(SystemInfoResponse, DeviceType)> {
-        let url = format!("{}/api/system/info", self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send request to device")?;
-
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
-
-        let json_text = response
-            .text()
-            .await
-            .context("Failed to get response text")?;
-
-        // Parse using device detection
-        let device_response =
-            DeviceResponse::from_json(&json_text).context("Failed to parse device response")?;
-
-        let device_type = device_response.get_device_type();
-        let system_info = device_response.to_unified_info();
-
-        Ok((system_info, device_type))
+        let device = self.get_device().await?;
+        Ok((device.to_unified_info(), device.get_device_type()))
     }
 
     // Get system statistics with device type detection
     pub async fn get_system_stats(&self) -> Result<SystemStatsResponse> {
-        let url = format!("{}/api/system/info", self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send request to device")?;
-
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
-
-        let json_text = response
-            .text()
-            .await
-            .context("Failed to get response text")?;
-
-        // Parse using device detection
-        let device_response =
-            DeviceResponse::from_json(&json_text).context("Failed to parse device response")?;
-
-        Ok(device_response.to_unified_stats())
+        Ok(self.get_device().await?.to_unified_stats())
     }
 
     // Get dashboard statistics (usually more detailed)
     pub async fn get_dashboard_stats(&self) -> Result<SystemStatsResponse> {
-        let url = format!("{}/api/system/statistics/dashboard", self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send request to device")?;
-
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
-
-        let stats: SystemStatsResponse = response
-            .json()
-            .await
-            .context("Failed to parse dashboard stats response")?;
-
-        Ok(stats)
+        parse_untrusted_json(&self.get("/api/system/statistics/dashboard").await?)
+            .context("Failed to parse dashboard stats response")
     }
 
     // Get ASIC information
     pub async fn get_asic_info(&self) -> Result<AsicResponse> {
-        let url = format!("{}/api/system/asic", self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send request to device")?;
-
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
-
-        let asic: AsicResponse = response
-            .json()
-            .await
-            .context("Failed to parse ASIC info response")?;
-
-        Ok(asic)
+        parse_untrusted_json(&self.get("/api/system/asic").await?)
+            .context("Failed to parse ASIC info response")
     }
 
-    /// Raw `/api/system/info` answer, as the firmware sent it.
+    /// Raw `/api/system/info` answer, as the firmware sent it. Its text can hold control
+    /// characters: settings are compared with it and parts of it are sent back.
     pub async fn get_info_json(&self) -> Result<serde_json::Value> {
-        let url = format!("{base}/api/system/info", base = self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send request to device")?;
-
-        if !response.status().is_success() {
-            bail!("HTTP error: {status}", status = response.status());
-        }
-
-        response
-            .json()
-            .await
+        serde_json::from_str(&self.get("/api/system/info").await?)
             .context("Failed to parse device info response")
     }
 
@@ -248,7 +178,7 @@ impl AxeOsClient {
                     if status.is_success() {
                         return Ok(());
                     }
-                    let error_text = response.text().await.unwrap_or_default();
+                    let error_text = error_text(response).await;
                     bail!("device answered HTTP {status}: {error_text}");
                 }
                 Err(e) if e.is_connect() && attempt < REQUEST_ATTEMPTS => {
@@ -325,13 +255,11 @@ impl AxeOsClient {
                 timestamp: chrono::Utc::now(),
             }
         } else {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
+            let status = response.status();
+            let error_text = error_text(response).await;
             CommandResult {
                 success: false,
-                message: format!("Failed to restart system: {error_text}"),
+                message: format!("Failed to restart system: HTTP {status}: {error_text}"),
                 data: None,
                 timestamp: chrono::Utc::now(),
             }
@@ -342,25 +270,8 @@ impl AxeOsClient {
 
     // Scan for WiFi networks
     pub async fn scan_wifi(&self) -> Result<WifiScanResponse> {
-        let url = format!("{}/api/system/wifi/scan", self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send WiFi scan request to device")?;
-
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
-
-        let scan_result: WifiScanResponse = response
-            .json()
-            .await
-            .context("Failed to parse WiFi scan response")?;
-
-        Ok(scan_result)
+        parse_untrusted_json(&self.get("/api/system/wifi/scan").await?)
+            .context("Failed to parse WiFi scan response")
     }
 
     /// Refused: see `OTA_REFUSED`.

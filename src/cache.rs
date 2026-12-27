@@ -116,7 +116,8 @@ impl DeviceCache {
             }
         };
 
-        let cache: DeviceCache = serde_json::from_str(&content).with_context(|| {
+        // An older axectl saved names as the devices sent them.
+        let cache: DeviceCache = crate::api::parse_untrusted_json(&content).with_context(|| {
             format!(
                 "Failed to parse cache file: {path}",
                 path = cache_file.display()

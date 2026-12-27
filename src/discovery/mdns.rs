@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
-use crate::api::{AxeOsClient, Device, DeviceStatus, DeviceType};
+use crate::api::{AxeOsClient, Device, DeviceStatus, DeviceType, clean_text};
 
 /// The one mDNS daemon of this process. A daemon is a thread with sockets of its own that dropping
 /// the handle does not stop, so discoveries share it and take turns.
@@ -190,7 +190,7 @@ impl MdnsDiscovery {
         match event {
             ServiceEvent::ServiceResolved(info) => {
                 let device = MdnsDevice {
-                    hostname: info.get_hostname().to_string(),
+                    hostname: clean_text(info.get_hostname()),
                     ip_addresses: info
                         .get_addresses()
                         .iter()
