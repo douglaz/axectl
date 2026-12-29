@@ -161,7 +161,7 @@ impl AxectlMcpServer {
         let device = DeviceCache::load(cache_dir.as_ref())?
             .find_device(device_id)?
             .with_context(|| format!("Device not found: {device_id}"))?;
-        AxeOsClient::new(&device.ip_address)
+        Ok(AxeOsClient::new(&device.ip_address)?.with_expected_serial(device.serial_number))
     }
 
     /// Devices a bulk tool goes to, and an error result for each requested address that is
@@ -226,7 +226,10 @@ fn parse_params<T: serde::de::DeserializeOwned>(params: serde_json::Value) -> Re
 /// Result of a bulk tool: `report` with the per-device results added. It is an error if any
 /// device failed, like the exit status of a CLI settings write.
 fn bulk_result(mut report: serde_json::Value, results: Vec<serde_json::Value>) -> CallToolResult {
-    let failed = results.iter().any(|r| r["success"] != true);
+    let failed = results.is_empty() || results.iter().any(|r| r["success"] != true);
+    if results.is_empty() {
+        report["error"] = serde_json::json!("no matching devices found, nothing was sent");
+    }
     report["total"] = results.len().into();
     report["results"] = results.into();
     let content = vec![ContentBlock::text(format!("{report:#}"))];
@@ -450,7 +453,12 @@ impl AxectlMcpServer {
 
         for device in devices {
             let restarted = match AxeOsClient::new(&device.ip_address) {
-                Ok(client) => client.restart_system().await,
+                Ok(client) => {
+                    client
+                        .with_expected_serial(device.serial_number.clone())
+                        .restart_system()
+                        .await
+                }
                 Err(e) => Err(e),
             };
             let error = match restarted {
@@ -490,7 +498,7 @@ impl AxectlMcpServer {
 
         for device in devices {
             let client = match AxeOsClient::new(&device.ip_address) {
-                Ok(c) => c,
+                Ok(c) => c.with_expected_serial(device.serial_number.clone()),
                 Err(e) => {
                     results.push(serde_json::json!({
                         "device": device.name,
@@ -547,7 +555,7 @@ impl AxectlMcpServer {
 
         for device in devices {
             let client = match AxeOsClient::new(&device.ip_address) {
-                Ok(c) => c,
+                Ok(c) => c.with_expected_serial(device.serial_number.clone()),
                 Err(e) => {
                     results.push(serde_json::json!({
                         "device": device.name,

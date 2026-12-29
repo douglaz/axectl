@@ -139,3 +139,64 @@ fn test_control_of_unknown_device_fails() -> Result<()> {
     assert_eq!(succeeded, [], "these exited 0");
     Ok(())
 }
+
+/// Empty bulk selections, failed restarts, and unmatched --ip-address on restart must exit non-zero.
+#[test]
+fn test_bulk_empty_and_restart_failures_exit_non_zero() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Empty cache
+    let empty_cache = Command::new(env!("CARGO_BIN_EXE_axectl"))
+        .args(["--format", "json", "--no-color", "--cache-dir"])
+        .arg(dir.path())
+        .args(["bulk", "restart", "--all", "--force"])
+        .output()?;
+    assert!(!empty_cache.status.success(), "empty cache exited 0");
+
+    // Failing miner in cache
+    let mut server = mockito::Server::new();
+    server
+        .mock("POST", "/api/system/restart")
+        .with_status(500)
+        .with_body("boom")
+        .create();
+    let mut cache = axectl::DeviceCache::new();
+    cache.add_device(axectl::Device {
+        name: "miner".to_string(),
+        ip_address: server.host_with_port(),
+        device_type: axectl::DeviceType::BitaxeGamma,
+        serial_number: None,
+        status: axectl::DeviceStatus::Online,
+        discovered_at: chrono::Utc::now(),
+        last_seen: chrono::Utc::now(),
+        stats: None,
+    });
+    cache.save(dir.path())?;
+
+    // Empty filter match (wrong type)
+    let no_match = Command::new(env!("CARGO_BIN_EXE_axectl"))
+        .args(["--format", "json", "--no-color", "--cache-dir"])
+        .arg(dir.path())
+        .args(["bulk", "show-config", "--device-type", "nerdqaxe"])
+        .output()?;
+    assert!(!no_match.status.success(), "empty filter exited 0");
+
+    // Failed restart
+    let failed_restart = Command::new(env!("CARGO_BIN_EXE_axectl"))
+        .args(["--format", "json", "--no-color", "--cache-dir"])
+        .arg(dir.path())
+        .args(["bulk", "restart", "--all", "--force"])
+        .output()?;
+    assert!(!failed_restart.status.success(), "failed restart exited 0");
+
+    // Unmatched explicit IP on restart
+    let unmatched = Command::new(env!("CARGO_BIN_EXE_axectl"))
+        .args(["--format", "json", "--no-color", "--cache-dir"])
+        .arg(dir.path())
+        .args(["bulk", "restart", "--ip-address", "127.0.0.1:1", "--force"])
+        .output()?;
+    assert!(!unmatched.status.success(), "unmatched restart IP exited 0");
+    let json: serde_json::Value = serde_json::from_slice(&unmatched.stdout)?;
+    assert_eq!(json["results"][0]["ip"], "127.0.0.1:1");
+    assert_eq!(json["results"][0]["success"], false);
+    Ok(())
+}

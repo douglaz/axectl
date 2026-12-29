@@ -76,6 +76,17 @@ pub fn is_local_ip(ip: &IpAddr) -> bool {
         }
 }
 
+/// Whether a cached device address string (IP or IP:port) points to a local/private host.
+pub fn is_local_address(addr: &str) -> bool {
+    if let Ok(ip) = addr.parse::<IpAddr>() {
+        return is_local_ip(&ip);
+    }
+    if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+        return is_local_ip(&sock.ip());
+    }
+    false
+}
+
 /// Refuse to scan public addresses, and IPv4 ranges above 65536 addresses. Of an IPv6 range
 /// `get_network_addresses` takes the first 1000 only.
 pub fn ensure_scannable(network: &IpNetwork) -> Result<()> {

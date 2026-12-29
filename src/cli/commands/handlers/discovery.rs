@@ -47,7 +47,17 @@ pub async fn perform_discovery(
                     color,
                 );
             }
-            cache.get_known_ips()
+            cache
+                .get_known_ips()
+                .into_iter()
+                .filter(|ip| {
+                    let ok = net_utils::is_local_address(ip);
+                    if !ok {
+                        tracing::warn!("Skipping non-local cached address during discovery: {ip}");
+                    }
+                    ok
+                })
+                .collect()
         }
         Err(e) => {
             print_warning(&format!("Cached devices are not probed: {e:#}"), color);

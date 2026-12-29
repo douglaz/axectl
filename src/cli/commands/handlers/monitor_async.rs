@@ -356,10 +356,20 @@ where
                     });
 
                     for device in discovered {
-                        if !state_guard.devices.contains_key(&device.ip_address) {
-                            // The cache may know the type of a device that could not be read.
-                            let cached = cache_guard.get_device(&device.ip_address);
-                            new_devices.push(cached.map_or(device, |c| c.device.clone()));
+                        // The cache may know the type of a device that could not be read.
+                        let resolved = cache_guard
+                            .get_device(&device.ip_address)
+                            .map_or(device, |c| c.device.clone());
+                        let needs_update = match state_guard.devices.get(&resolved.ip_address) {
+                            None => true,
+                            Some(existing) => {
+                                existing.device_type != resolved.device_type
+                                    || existing.name != resolved.name
+                                    || existing.serial_number != resolved.serial_number
+                            }
+                        };
+                        if needs_update {
+                            new_devices.push(resolved);
                         }
                     }
                 }
@@ -412,7 +422,8 @@ async fn handle_monitor_message(
         MonitorMessage::NewDevices(devices) => {
             let mut state_guard = state.write().await;
             for device in devices {
-                if matches!(config.format, OutputFormat::Text) {
+                let is_new = !state_guard.devices.contains_key(&device.ip_address);
+                if is_new && matches!(config.format, OutputFormat::Text) {
                     print_success(
                         &format!(
                             "🆕 New device discovered: {name} ({ip})",
@@ -425,7 +436,7 @@ async fn handle_monitor_message(
                 // A miner that got a new address is not at the old one any more.
                 state_guard
                     .devices
-                    .retain(|_, known| !same_serial(known, &device));
+                    .retain(|ip, known| *ip == device.ip_address || !same_serial(known, &device));
                 state_guard
                     .devices
                     .insert(device.ip_address.clone(), device);

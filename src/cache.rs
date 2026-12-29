@@ -67,15 +67,30 @@ pub struct CachedDevice {
     pub last_probed: DateTime<Utc>,
 }
 
+/// Normalize a device serial number / MAC address. Blank, control-only, replacement-char,
+/// or non-alphanumeric strings are treated as unknown so separate miners never collide.
+pub(crate) fn normalize_serial(raw: &str) -> Option<&str> {
+    let serial = raw.trim();
+    if serial.is_empty()
+        || serial.contains('\u{fffd}')
+        || serial.chars().any(|c| c.is_control())
+        || !serial.chars().any(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(serial)
+}
+
 /// The serial number of a device without surrounding whitespace. A blank one is unknown.
-fn known_serial(device: &Device) -> Option<&str> {
-    let serial = device.serial_number.as_deref()?.trim();
-    (!serial.is_empty()).then_some(serial)
+pub(crate) fn known_serial(device: &Device) -> Option<&str> {
+    device.serial_number.as_deref().and_then(normalize_serial)
 }
 
 /// Whether both devices report the same serial number. An unknown one is equal to nothing.
 pub(crate) fn same_serial(a: &Device, b: &Device) -> bool {
-    known_serial(a).is_some_and(|serial| known_serial(b) == Some(serial))
+    known_serial(a).is_some_and(|serial| {
+        known_serial(b).is_some_and(|other| serial.eq_ignore_ascii_case(other))
+    })
 }
 
 /// Device cache file structure
@@ -639,5 +654,34 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(10))??;
         assert!(dir.path().join("devices.json").exists());
         Ok(())
+    }
+
+    #[test]
+    fn test_sanitized_whitespace_serial_from_json_does_not_collapse_devices() {
+        let json = r#"{
+            "ASICModel": "BM1370", "boardVersion": "601", "version": "2.0.0",
+            "macAddr": "\t\n", "hostname": "m", "ssid": "x",
+            "wifiStatus": "Connected", "wifiRSSI": -45, "stratumURL": "pool.example.com",
+            "stratumPort": 3333, "stratumUser": "user", "frequency": 525, "voltage": 1200,
+            "fanspeed": 75, "temp": 55.0, "power": 15.8, "hashRate": 485.2, "uptimeSeconds": 3600,
+            "sharesAccepted": 150, "sharesRejected": 2, "bestDiff": "1K"
+        }"#;
+        let info = crate::api::DeviceResponse::from_json(json)
+            .unwrap()
+            .to_unified_info();
+        let mut cache = DeviceCache::new();
+        for (name, ip) in [("a", "192.168.1.10"), ("b", "192.168.1.11")] {
+            cache.update_device(Device {
+                name: name.to_string(),
+                ip_address: ip.to_string(),
+                device_type: DeviceType::BitaxeGamma,
+                serial_number: Some(info.mac_address.clone()),
+                status: DeviceStatus::Online,
+                discovered_at: Utc::now(),
+                last_seen: Utc::now(),
+                stats: None,
+            });
+        }
+        assert_eq!(cache.device_count(), 2);
     }
 }

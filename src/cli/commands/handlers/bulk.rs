@@ -52,7 +52,7 @@ pub async fn bulk(
                 );
             }
         }
-        return Ok(());
+        bail!("No devices in cache");
     }
 
     // Filter devices based on action parameters
@@ -132,7 +132,7 @@ pub async fn bulk(
                 );
             }
         }
-        return Ok(());
+        bail!("No matching devices found");
     }
 
     // Refuse bad settings before asking for confirmation or touching any device.
@@ -205,7 +205,9 @@ pub async fn bulk(
 
     // Execute the action
     match action {
-        BulkAction::Restart { .. } => execute_restart(&target_devices, format, color).await,
+        BulkAction::Restart { .. } => {
+            execute_restart(&target_devices, &unmatched, format, color).await
+        }
         BulkAction::SetFanSpeed { speed, restart, .. } => {
             let update = match settings_update {
                 Some(update) => update,
@@ -250,10 +252,11 @@ pub async fn bulk(
     }
 }
 
-/// Addresses named with `--ip-address` on a settings write.
+/// Addresses named with `--ip-address` on a bulk control/settings action.
 fn requested_write_targets(action: &BulkAction) -> &[String] {
     match action {
-        BulkAction::SetFanSpeed { ip_addresses, .. }
+        BulkAction::Restart { ip_addresses, .. }
+        | BulkAction::SetFanSpeed { ip_addresses, .. }
         | BulkAction::UpdateSettings { ip_addresses, .. }
         | BulkAction::UpdateBitcoinAddress { ip_addresses, .. } => ip_addresses,
         _ => &[],
@@ -312,7 +315,12 @@ fn command_error(result: Result<CommandResult>) -> Option<String> {
 }
 
 /// Execute restart on all target devices
-async fn execute_restart(devices: &[Device], format: OutputFormat, color: bool) -> Result<()> {
+async fn execute_restart(
+    devices: &[Device],
+    unmatched: &[String],
+    format: OutputFormat,
+    color: bool,
+) -> Result<()> {
     if format == OutputFormat::Text {
         print_info(
             &format!("Restarting {count} device(s)...", count = devices.len()),
@@ -321,11 +329,16 @@ async fn execute_restart(devices: &[Device], format: OutputFormat, color: bool) 
     }
 
     let mut results = Vec::new();
+    let mut failed = 0usize;
 
     for device in devices {
-        let client = AxeOsClient::new(&device.ip_address)?;
+        let client = AxeOsClient::new(&device.ip_address)?
+            .with_expected_serial(device.serial_number.clone());
         let message = command_error(client.restart_system().await);
         let success = message.is_none();
+        if !success {
+            failed += 1;
+        }
 
         if format == OutputFormat::Text {
             if success {
@@ -350,16 +363,33 @@ async fn execute_restart(devices: &[Device], format: OutputFormat, color: bool) 
         }));
     }
 
+    for ip in unmatched {
+        failed += 1;
+        let msg = "not found online in the device cache, nothing was sent (run 'axectl discover')";
+        if format == OutputFormat::Text {
+            print_error(&format!("✗ {ip} failed: {msg}"), color);
+        }
+        results.push(serde_json::json!({
+            "device": ip,
+            "ip": ip,
+            "success": false,
+            "error": msg
+        }));
+    }
+
     if format == OutputFormat::Json {
         let output = serde_json::json!({
             "action": "restart",
-            "total_devices": devices.len(),
+            "total_devices": results.len(),
             "results": results,
             "timestamp": chrono::Utc::now()
         });
         print_json(&output, true)?;
     }
 
+    if failed > 0 {
+        bail!("{failed} of {} device(s) failed to restart", results.len());
+    }
     Ok(())
 }
 
@@ -399,7 +429,8 @@ async fn write_to_devices(
 ) -> Result<Vec<DeviceWrite>> {
     let mut results = Vec::new();
     for device in targets.devices {
-        let client = AxeOsClient::new(&device.ip_address)?;
+        let client = AxeOsClient::new(&device.ip_address)?
+            .with_expected_serial(device.serial_number.clone());
         let outcome = client.write_settings(update).await;
         let result = DeviceWrite::new(
             &client,
@@ -551,6 +582,7 @@ async fn execute_wifi_scan(devices: &[Device], format: OutputFormat, color: bool
         }
     }
 
+    let failed = results.iter().filter(|r| r["success"] != true).count();
     if format == OutputFormat::Json {
         let output = serde_json::json!({
             "action": "wifi_scan",
@@ -561,6 +593,9 @@ async fn execute_wifi_scan(devices: &[Device], format: OutputFormat, color: bool
         print_json(&output, true)?;
     }
 
+    if failed > 0 {
+        bail!("{failed} of {} device(s) failed WiFi scan", devices.len());
+    }
     Ok(())
 }
 
@@ -624,6 +659,7 @@ async fn execute_show_config(devices: &[Device], format: OutputFormat, color: bo
         }
     }
 
+    let failed = results.iter().filter(|r| r["success"] != true).count();
     if format == OutputFormat::Json {
         let output = serde_json::json!({
             "action": "show_config",
@@ -641,6 +677,9 @@ async fn execute_show_config(devices: &[Device], format: OutputFormat, color: bo
         );
     }
 
+    if failed > 0 {
+        bail!("{failed} of {} device(s) failed show-config", devices.len());
+    }
     Ok(())
 }
 
@@ -670,7 +709,8 @@ async fn execute_update_bitcoin_address(
     let mut results = Vec::new();
 
     for device in devices {
-        let client = AxeOsClient::new(&device.ip_address)?;
+        let client = AxeOsClient::new(&device.ip_address)?
+            .with_expected_serial(device.serial_number.clone());
 
         // The current settings give the hostname for the worker name.
         let (outcome, pool_user) = match client.get_info_json_retrying().await {

@@ -88,7 +88,7 @@ pub enum Commands {
         watch: bool,
 
         /// Update interval in seconds (with --watch)
-        #[arg(long, default_value = "30")]
+        #[arg(long, default_value = "30", value_parser = clap::value_parser!(u64).range(1..))]
         interval: u64,
 
         /// Perform network discovery before listing
@@ -137,7 +137,7 @@ pub enum Commands {
     /// Monitor devices continuously
     Monitor {
         /// Update interval in seconds
-        #[arg(long, default_value = "1")]
+        #[arg(long, default_value = "1", value_parser = clap::value_parser!(u64).range(1..))]
         interval: u64,
 
         /// Alert on high temperature (celsius)
@@ -169,7 +169,7 @@ pub enum Commands {
         discover: bool,
 
         /// Discovery interval in seconds (with --discover)
-        #[arg(long, default_value = "60")]
+        #[arg(long, default_value = "60", value_parser = clap::value_parser!(u64).range(1..))]
         discover_interval: u64,
 
         /// Network range to scan (auto-detected if not specified, only with --discover)

@@ -64,7 +64,8 @@ pub async fn control(
         bail!("Nothing was sent");
     };
 
-    let client = AxeOsClient::with_timeout(&device_info.ip_address, Duration::from_secs(60))?;
+    let client = AxeOsClient::with_timeout(&device_info.ip_address, Duration::from_secs(60))?
+        .with_expected_serial(device_info.serial_number.clone());
 
     let result = match action {
         ControlAction::SetFanSpeed { speed, restart } => {
