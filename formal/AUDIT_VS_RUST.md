@@ -255,7 +255,7 @@ None of this is in the Rust code.
 
 ## Checking it
 
-With Lean 4.35.0 on the path, in `formal/`:
+With Lean 4.37.1 on the path, in `formal/`:
 
 ```sh
 lake build
