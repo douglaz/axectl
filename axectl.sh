@@ -106,38 +106,109 @@ published_digest() {
 # Whether $1 exists and has not changed for more than 10 minutes
 too_old() { [[ -n "$(find "$1" -prune -mmin +10 2>/dev/null)" ]]; }
 
-# Whether lock directory $1 was left behind by a dead or timed-out update.
-# Never reclaim a lock whose recorded owner PID is still alive on this host, even if older
-# than the age threshold.
-lock_stale() {
-    local dir="$1" pid
+# Release our unique owner marker inside lock directory $1 and remove $1 only if empty.
+release_lock_dir() {
+    local dir="$1" entry="$2"
+    [[ -n "$entry" ]] || return 0
+    if [[ -e "${dir}/${entry}" ]]; then
+        rm -f "${dir}/${entry}" 2>/dev/null || true
+        rmdir "$dir" 2>/dev/null || true
+    fi
+}
+
+# Atomically create lock directory $1 and claim it with unique marker file $2
+# (named owner.<pid_or_0>.<unique_token>). Because reclaim only unlinks specific
+# previously observed owner.* filenames and relies on kernel-atomic rmdir (ENOTEMPTY
+# when non-empty), a live lock cannot be removed by a concurrent reclaimer. If two
+# processes somehow land markers in the same directory after an empty-dir ABA race,
+# the post-create directory check sees >1 owner.* entries and backs off safely.
+acquire_lock_dir() {
+    local dir="$1" entry="$2"
+    mkdir "$dir" 2>/dev/null || return 1
+    if ! : > "${dir}/${entry}" 2>/dev/null; then
+        return 1
+    fi
+    local nullglob_was_set=0
+    shopt -q nullglob && nullglob_was_set=1
+    shopt -s nullglob
+    local entries=("${dir}"/owner.*)
+    (( nullglob_was_set )) || shopt -u nullglob
+    if (( ${#entries[@]} != 1 )) || [[ "${entries[0]}" != "${dir}/${entry}" ]]; then
+        rm -f "${dir}/${entry}" 2>/dev/null || true
+        rmdir "$dir" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+# Reclaim lock directory $1 only if every observed owner inside it is dead (subshell PID)
+# or older than 10 minutes when PID is 0. Removes only the exact owner.* filenames snapshotted before
+# checking, then calls rmdir so a newly created owner.* entry blocks removal with ENOTEMPTY.
+reclaim_stale_dir() {
+    local dir="$1"
+    [[ -d "$dir" ]] || return 1
+
+    local nullglob_was_set=0
+    shopt -q nullglob && nullglob_was_set=1
+    shopt -s nullglob
+    local entries=("${dir}"/owner.*)
+    (( nullglob_was_set )) || shopt -u nullglob
+
+    if (( ${#entries[@]} > 0 )); then
+        local f base rest pid
+        for f in "${entries[@]}"; do
+            [[ -f "$f" ]] || return 1
+            base="${f##*/}"
+            rest="${base#owner.}"
+            pid="${rest%%.*}"
+            if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+                kill -0 "$pid" 2>/dev/null && return 1
+            else
+                too_old "$f" || return 1
+            fi
+        done
+        rm -f "${entries[@]}" 2>/dev/null || true
+        rmdir "$dir" 2>/dev/null
+        return $?
+    fi
+
+    # Legacy lock directory with pid file (from earlier axectl.sh versions or tests).
     if [[ -f "$dir/pid" ]]; then
+        local pid now_pid
         pid=$(cat "$dir/pid" 2>/dev/null) || return 1
         if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
             kill -0 "$pid" 2>/dev/null && return 1
-            return 0
+        else
+            too_old "$dir" || return 1
         fi
+        # Re-check pid before unlinking to narrow replacement races with legacy wrappers.
+        now_pid=$(cat "$dir/pid" 2>/dev/null) || return 1
+        [[ "$now_pid" == "$pid" ]] || return 1
+        rm -f "$dir/pid" 2>/dev/null || true
+        rmdir "$dir" 2>/dev/null
+        return $?
     fi
-    too_old "$dir"
+
+    # Empty (or legacy unmarked) lock directory: re-check age to narrow the replacement
+    # window before rmdir (populated token locks are protected by ENOTEMPTY).
+    too_old "$dir" || return 1
+    too_old "$dir" || return 1
+    rmdir "$dir" 2>/dev/null
 }
 
 # Take the update lock without waiting. Always uses one atomic lock directory protocol per
-# install directory so processes with different PATHs contend on the same lock. A lock folder
-# whose owner died or that is older than the fetch limits (10 minutes) is reclaimed safely one
-# process at a time.
+# install directory so processes with different PATHs contend on the same lock.
 try_lock() {
-    local dir="${LOCK_FILE}.d" my_pid="$1"
+    local dir="${LOCK_FILE}.d" entry="$1"
+    # Clean up any abandoned legacy .reclaim directory left by an older wrapper.
     ! too_old "${dir}.reclaim" || rmdir "${dir}.reclaim" 2>/dev/null || true
-    # One process at a time removes a stale lock, and checks again inside the guard:
-    # another one may have replaced the old lock with its own since the first look
-    if lock_stale "$dir" && mkdir "${dir}.reclaim" 2>/dev/null; then
-        ! lock_stale "$dir" || { mv "$dir" "${dir}.old.${my_pid}" && rm -rf "${dir}.old.${my_pid}"; } 2>/dev/null || true
-        rmdir "${dir}.reclaim" 2>/dev/null || true
-    fi
-    if mkdir "$dir" 2>/dev/null; then
-        printf '%s
-' "$my_pid" > "${dir}/pid" 2>/dev/null || true
+
+    if acquire_lock_dir "$dir" "$entry"; then
         return 0
+    fi
+    if reclaim_stale_dir "$dir"; then
+        acquire_lock_dir "$dir" "$entry"
+        return $?
     fi
     return 1
 }
@@ -155,12 +226,15 @@ update_binary() (
     asset="${BINARY_NAME}-${platform}.${ext}"
 
     mkdir -p "$RELEASES_DIR" || fail "Cannot create ${RELEASES_DIR}"
-    my_pid=$(sh -c 'echo $PPID')
-    have_lock=0
+    # Record the updater subshell PID (BASHPID on Bash 4+, sh $PPID on Bash 3.2) so live
+    # updaters are never reclaimed by age; fall back to 0 (age check) only if unavailable.
+    my_pid="${BASHPID:-$(sh -c 'echo $PPID' 2>/dev/null || echo 0)}"
+    [[ "$my_pid" =~ ^[1-9][0-9]*$ ]] || my_pid=0
+    my_entry="owner.${my_pid}.$$-$(date +%s)-${RANDOM:-0}-${RANDOM:-0}"
     work_dir=""
-    trap 'rm -rf ${work_dir:+"$work_dir"}; if (( have_lock )) && [[ "$(cat "${LOCK_FILE}.d/pid" 2>/dev/null)" == "$my_pid" ]]; then rm -rf "${LOCK_FILE}.d" 2>/dev/null || true; fi' EXIT
+    trap 'rm -rf ${work_dir:+"$work_dir"}; release_lock_dir "${LOCK_FILE}.d" "$my_entry"' EXIT
     tries=0
-    until try_lock "$my_pid"; do
+    until try_lock "$my_entry"; do
         # Only a first install has to wait for the other process
         if [[ -f "$INSTALLED_BINARY" ]]; then
             exit "$LOCKED"
@@ -168,7 +242,6 @@ update_binary() (
         (( ++tries < 120 )) || fail "Another process is still installing ${BINARY_NAME}"
         sleep 1
     done
-    have_lock=1
     # Inside the install directory, so that every mv is an atomic rename
     work_dir=$(mktemp -d "${INSTALL_DIR}/.update.XXXXXX") || fail "Cannot write to ${INSTALL_DIR}"
 
