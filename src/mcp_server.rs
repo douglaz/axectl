@@ -161,7 +161,8 @@ impl AxectlMcpServer {
         let device = DeviceCache::load(cache_dir.as_ref())?
             .find_device(device_id)?
             .with_context(|| format!("Device not found: {device_id}"))?;
-        Ok(AxeOsClient::new(&device.ip_address)?.with_expected_serial(device.serial_number))
+        Ok(AxeOsClient::new(&device.ip_address)?
+            .require_cached_serial(device.serial_number.as_deref()))
     }
 
     /// Devices a bulk tool goes to, and an error result for each requested address that is
@@ -455,7 +456,7 @@ impl AxectlMcpServer {
             let restarted = match AxeOsClient::new(&device.ip_address) {
                 Ok(client) => {
                     client
-                        .with_expected_serial(device.serial_number.clone())
+                        .require_cached_serial(device.serial_number.as_deref())
                         .restart_system()
                         .await
                 }
@@ -498,7 +499,7 @@ impl AxectlMcpServer {
 
         for device in devices {
             let client = match AxeOsClient::new(&device.ip_address) {
-                Ok(c) => c.with_expected_serial(device.serial_number.clone()),
+                Ok(c) => c.require_cached_serial(device.serial_number.as_deref()),
                 Err(e) => {
                     results.push(serde_json::json!({
                         "device": device.name,
@@ -555,7 +556,7 @@ impl AxectlMcpServer {
 
         for device in devices {
             let client = match AxeOsClient::new(&device.ip_address) {
-                Ok(c) => c.with_expected_serial(device.serial_number.clone()),
+                Ok(c) => c.require_cached_serial(device.serial_number.as_deref()),
                 Err(e) => {
                     results.push(serde_json::json!({
                         "device": device.name,
@@ -916,7 +917,14 @@ mod tests {
                     name: device_type.to_string(),
                     ip_address: fake.address.clone(),
                     device_type,
-                    serial_number: None,
+                    serial_number: Some(
+                        if matches!(device_type, DeviceType::NerdqaxePlus) {
+                            "F0:9E:9E:00:00:12"
+                        } else {
+                            "AA:BB:CC:DD:EE:01"
+                        }
+                        .to_string(),
+                    ),
                     status: DeviceStatus::Online,
                     discovered_at: chrono::Utc::now(),
                     last_seen: chrono::Utc::now(),

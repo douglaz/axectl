@@ -15,7 +15,7 @@
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use super::models::{CommandResult, clean_text};
 
@@ -568,6 +568,7 @@ fn check_entries(key: &str, value: &Value) -> Option<String> {
         return Some(format!("'{key}' must have at least one entry"));
     }
     let mut problems = Vec::new();
+    let mut seen_pool_ids = HashSet::new();
     for (position, entry) in entries.iter().enumerate() {
         let Some(fields) = entry.as_object() else {
             problems.push(format!("'{key}' entry {position} must be an object"));
@@ -597,19 +598,43 @@ fn check_entries(key: &str, value: &Value) -> Option<String> {
                 problems.push(format!("'{key}' entry {position}: {problem}"));
             }
         }
-        if key == "pools" && fields.get("id").and_then(Value::as_u64).is_none() {
-            problems.push(format!("'pools' entry {position} needs a numeric 'id'"));
+        if key == "pools" {
+            match fields.get("id").and_then(Value::as_u64) {
+                None => problems.push(format!(
+                    "'pools' entry {position} needs a whole-number 'id'"
+                )),
+                Some(id) => {
+                    if !seen_pool_ids.insert(id) {
+                        problems.push(format!("'pools' contains duplicate id {id}"));
+                    }
+                }
+            }
         }
-        if key == "fans" {
-            let manual = fields.get("mode").is_some_and(|v| {
-                v == &json!(0)
-                    || v == &json!(false)
-                    || v.as_str().is_some_and(|m| m.eq_ignore_ascii_case("manual"))
-            });
-            if manual && !fields.contains_key("manualSpeed") {
+        if key == "fans"
+            && let Some(mode) = fields.get("mode")
+        {
+            let valid_mode = mode.as_u64().is_some_and(|v| v <= 2)
+                || mode.is_boolean()
+                || mode.as_str().is_some_and(|m| {
+                    m.eq_ignore_ascii_case("manual")
+                        || m.eq_ignore_ascii_case("auto")
+                        || m.eq_ignore_ascii_case("pid")
+                });
+            if !valid_mode {
                 problems.push(format!(
-                    "'fans' entry {position}: manual fan mode also needs 'manualSpeed'"
+                    "'fans' entry {position}: 'mode' must be 0/1/2, true/false, or manual/auto/pid"
                 ));
+            } else {
+                let manual = mode.as_u64() == Some(0)
+                    || mode == &json!(false)
+                    || mode
+                        .as_str()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("manual"));
+                if manual && !fields.contains_key("manualSpeed") {
+                    problems.push(format!(
+                        "'fans' entry {position}: manual fan mode also needs 'manualSpeed'"
+                    ));
+                }
             }
         }
     }
@@ -639,6 +664,9 @@ fn check_value(key: &str, value: &Value) -> Option<String> {
     }
     if key == "overheat_mode" && !(value.is_boolean() || value.as_u64().is_some_and(|v| v <= 1)) {
         return Some("'overheat_mode' must be true/false, 0 or 1".to_string());
+    }
+    if matches!(key, "primaryPoolIndex" | "secondaryPoolIndex") && value.as_u64().is_none() {
+        return Some(format!("'{key}' must be a non-negative whole number"));
     }
     // A negative gain would slow the fan as the chip heats up, and values above 655.35
     // overflow NerdQAxe++ v1.1's uint16_t (gain * 100) representation.
@@ -1420,8 +1448,8 @@ mod tests {
 
     #[test]
     fn test_structured_type_mismatch_is_not_applied() -> Result<()> {
-        // NerdQAxe++ v1.1 ignores an object where it expects a number.
-        let update = SettingsUpdate::from_json_str(r#"{"fans": [{"mode": {}}]}"#)?;
+        // A string mode never matches a numeric mode reported by NerdQAxe++ v1.1.
+        let update = SettingsUpdate::from_json_str(r#"{"fans": [{"mode": "pid"}]}"#)?;
         let mut info = nerdqaxe_info();
         info["fans"] = json!([{"mode": 2, "manualSpeed": 60}]);
         assert_eq!(update.check(&info)[0].result, FieldResult::NotApplied);
@@ -1432,6 +1460,12 @@ mod tests {
     fn test_per_fan_manual_mode_requires_manual_speed_and_bounds_pid() -> Result<()> {
         for bad in [
             r#"{"fans": [{"mode": 0}]}"#,
+            r#"{"fans": [{"mode": 0.0}]}"#,
+            r#"{"fans": [{"mode": 0.0, "manualSpeed": 50}]}"#,
+            r#"{"fans": [{"mode": {}}]}"#,
+            r#"{"primaryPoolIndex": 1.0, "stratumUser": "bc1qnew.gamma"}"#,
+            r#"{"secondaryPoolIndex": -1, "fallbackStratumUser": "bc1qnew.gamma"}"#,
+            r#"{"pools": [{"id": 1, "stratumUser": "a"}, {"id": 1, "stratumPort": 3333}]}"#,
             r#"{"fans": [{"mode": false}]}"#,
             r#"{"fans": [{"mode": "manual"}]}"#,
             r#"{"fans": [{"mode": "MANUAL"}]}"#,

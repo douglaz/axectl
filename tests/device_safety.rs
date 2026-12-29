@@ -45,7 +45,7 @@ fn cache(name: &str, address: String) -> Result<TempDir> {
         name: name.to_string(),
         ip_address: address,
         device_type: DeviceType::BitaxeGamma,
-        serial_number: None,
+        serial_number: Some("AA:BB:CC:DD:EE:FF".to_string()),
         status: DeviceStatus::Online,
         discovered_at: chrono::Utc::now(),
         last_seen: chrono::Utc::now(),

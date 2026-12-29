@@ -67,7 +67,7 @@ fn test_updates_are_refused() -> Result<()> {
         name: "miner".to_string(),
         ip_address: server.host_with_port(),
         device_type: axectl::DeviceType::BitaxeGamma,
-        serial_number: None,
+        serial_number: Some("AA:BB:CC:DD:EE:FF".to_string()),
         status: axectl::DeviceStatus::Online,
         discovered_at: chrono::Utc::now(),
         last_seen: chrono::Utc::now(),
@@ -155,6 +155,10 @@ fn test_bulk_empty_and_restart_failures_exit_non_zero() -> Result<()> {
     // Failing miner in cache
     let mut server = mockito::Server::new();
     server
+        .mock("GET", "/api/system/info")
+        .with_body(r#"{"macAddr":"AA:BB:CC:DD:EE:FF"}"#)
+        .create();
+    server
         .mock("POST", "/api/system/restart")
         .with_status(500)
         .with_body("boom")
@@ -164,7 +168,7 @@ fn test_bulk_empty_and_restart_failures_exit_non_zero() -> Result<()> {
         name: "miner".to_string(),
         ip_address: server.host_with_port(),
         device_type: axectl::DeviceType::BitaxeGamma,
-        serial_number: None,
+        serial_number: Some("AA:BB:CC:DD:EE:FF".to_string()),
         status: axectl::DeviceStatus::Online,
         discovered_at: chrono::Utc::now(),
         last_seen: chrono::Utc::now(),

@@ -441,7 +441,12 @@ jobs:
             if [ -n "$old" ]; then
               gh api --silent --method DELETE "repos/$GH_REPO/releases/assets/$old"
             fi
-            rename_asset "$new" "$name" || die "Failed to promote $name"
+            if ! rename_asset "$new" "$name"; then
+              # Fall back to direct upload so the public filename is not left missing.
+              gh release upload "$TAG" "release-files/$name" --clobber \
+                || die "Failed to promote $name"
+              gh api --silent --method DELETE "repos/$GH_REPO/releases/assets/$new" || true
+            fi
           done
 
           gh release edit "$TAG" \

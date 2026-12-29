@@ -3,8 +3,9 @@
 ## Current branch status
 
 The baseline audit below was written against historical commit `5a4a1d5`, before the v2 hardening
-commits on this branch. The defects identified as open in that baseline are now addressed on this
-branch:
+commits on this branch. The eight hardware-safety and reliability defects listed in the table below
+(P2-1, A1–A5, L1, R1) from that baseline are addressed on this branch (other lower-priority items
+such as P2-11 remain open as noted in the baseline sections below):
 
 | # | Historical baseline (`5a4a1d5`) | Disposition on current branch |
 |---|---|---|

@@ -73,7 +73,7 @@ pub(crate) fn normalize_serial(raw: &str) -> Option<&str> {
     let serial = raw.trim();
     if serial.is_empty()
         || serial.contains('\u{fffd}')
-        || serial.chars().any(|c| c.is_control())
+        || crate::api::clean_text(serial) != serial
         || !serial.chars().any(|c| c.is_ascii_alphanumeric())
     {
         return None;

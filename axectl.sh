@@ -107,14 +107,18 @@ published_digest() {
 too_old() { [[ -n "$(find "$1" -prune -mmin +10 2>/dev/null)" ]]; }
 
 # Whether lock directory $1 was left behind by a dead or timed-out update.
+# Never reclaim a lock whose recorded owner PID is still alive on this host, even if older
+# than the age threshold.
 lock_stale() {
     local dir="$1" pid
-    too_old "$dir" && return 0
     if [[ -f "$dir/pid" ]]; then
         pid=$(cat "$dir/pid" 2>/dev/null) || return 1
-        [[ "$pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$pid" 2>/dev/null && return 0
+        if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            kill -0 "$pid" 2>/dev/null && return 1
+            return 0
+        fi
     fi
-    return 1
+    too_old "$dir"
 }
 
 # Take the update lock without waiting. Always uses one atomic lock directory protocol per

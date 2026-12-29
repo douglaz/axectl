@@ -176,6 +176,12 @@ mkdir "$T/bin/.axectl.lock.d"; run
 check "runs the installed binary during another update" runs v5
 check "does not update during another update" not fetched checksums.txt
 check "does not remove another process's lock" test -d "$T/bin/.axectl.lock.d"
+printf '%s\n' "$$" > "$T/bin/.axectl.lock.d/pid"
+touch -d '1 hour ago' "$T/bin/.axectl.lock.d"
+run
+check "does not reclaim an old lock owned by a live process" test -d "$T/bin/.axectl.lock.d"
+check "does not update while a live owner holds an old lock" not fetched checksums.txt
+rm -f "$T/bin/.axectl.lock.d/pid"
 rmdir "$T/bin/.axectl.lock.d"; run
 check "updates once the other update has ended" runs v6
 

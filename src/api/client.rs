@@ -43,12 +43,22 @@ async fn error_text(response: Response) -> String {
 }
 
 #[derive(Debug, Clone)]
+enum IdentityCheck {
+    /// Direct client (e.g. unit tests): no cached serial requirement.
+    Unchecked,
+    /// Cache-selected mutation: live `/api/system/info` must report this normalized serial.
+    Require(String),
+    /// Cache-selected mutation where the cache entry lacks a usable serial: fail closed.
+    MissingCachedSerial,
+}
+
+#[derive(Debug, Clone)]
 pub struct AxeOsClient {
     client: Client,
     base_url: String,
     timeout: Duration,
     retry_delay: Duration,
-    expected_serial: Option<String>,
+    identity: IdentityCheck,
 }
 
 impl AxeOsClient {
@@ -81,7 +91,7 @@ impl AxeOsClient {
             base_url,
             timeout,
             retry_delay: Duration::from_secs(2),
-            expected_serial: None,
+            identity: IdentityCheck::Unchecked,
         })
     }
 
@@ -91,22 +101,29 @@ impl AxeOsClient {
         self
     }
 
-    /// Require the live device at this address to report `serial` before any mutating write or
-    /// restart. Prevents DHCP IP reassignment from sending credentials or settings to another
-    /// miner.
-    pub fn with_expected_serial(mut self, serial: Option<String>) -> Self {
-        self.expected_serial = serial
-            .as_deref()
-            .and_then(crate::cache::normalize_serial)
-            .map(str::to_string);
+    /// Require the live device at this address to match the cached `serial` before any mutating
+    /// write or restart. Fails closed when the cached entry has no usable serial so a stale cache
+    /// entry cannot send credentials or hardware settings to another miner after DHCP reassignment.
+    pub fn require_cached_serial(mut self, serial: Option<&str>) -> Self {
+        self.identity = match serial.and_then(crate::cache::normalize_serial) {
+            Some(valid) => IdentityCheck::Require(valid.to_string()),
+            None => IdentityCheck::MissingCachedSerial,
+        };
         self
     }
 
-    /// Fail closed if this client expects a specific cached serial number and the live `/api/system/info`
-    /// response does not match it.
+    /// Fail closed if this client requires a cached serial number and either the cache lacks one
+    /// or the live `/api/system/info` response does not match it.
     fn verify_identity(&self, current: &serde_json::Value) -> Result<()> {
-        let Some(expected) = self.expected_serial.as_deref() else {
-            return Ok(());
+        let expected = match &self.identity {
+            IdentityCheck::Unchecked => return Ok(()),
+            IdentityCheck::MissingCachedSerial => {
+                bail!(
+                    "cached device at {url} has no usable serial number, nothing was sent (run 'axectl discover')",
+                    url = clean_text(&self.base_url)
+                );
+            }
+            IdentityCheck::Require(expected) => expected.as_str(),
         };
         let actual = current
             .get("macAddr")
@@ -115,12 +132,15 @@ impl AxeOsClient {
         match actual {
             Some(found) if found.eq_ignore_ascii_case(expected) => Ok(()),
             Some(found) => bail!(
-                "device at {url} reports serial '{found}', expected cached serial '{expected}',                  nothing was sent (run 'axectl discover')",
-                url = self.base_url
+                "device at {url} reports serial '{found}', expected cached serial '{expected}', nothing was sent (run 'axectl discover')",
+                url = clean_text(&self.base_url),
+                found = clean_text(found),
+                expected = clean_text(expected),
             ),
             None => bail!(
-                "device at {url} did not report a valid serial number (expected '{expected}'),                  nothing was sent (run 'axectl discover')",
-                url = self.base_url
+                "device at {url} did not report a valid serial number (expected '{expected}'), nothing was sent (run 'axectl discover')",
+                url = clean_text(&self.base_url),
+                expected = clean_text(expected),
             ),
         }
     }
@@ -280,12 +300,18 @@ impl AxeOsClient {
 
     // Restart the system
     pub async fn restart_system(&self) -> Result<CommandResult> {
-        if self.expected_serial.is_some() {
-            let current = self
-                .get_info_json_retrying()
-                .await
-                .context("could not verify device identity before restart, nothing was sent")?;
-            self.verify_identity(&current)?;
+        match &self.identity {
+            IdentityCheck::Unchecked => {}
+            IdentityCheck::MissingCachedSerial => {
+                self.verify_identity(&serde_json::Value::Null)?;
+            }
+            IdentityCheck::Require(_) => {
+                let current = self
+                    .get_info_json_retrying()
+                    .await
+                    .context("could not verify device identity before restart, nothing was sent")?;
+                self.verify_identity(&current)?;
+            }
         }
         let url = format!("{}/api/system/restart", self.base_url);
 
@@ -713,7 +739,7 @@ mod tests {
 
         let client = AxeOsClient::new(&server.url())?
             .with_retry_delay(Duration::ZERO)
-            .with_expected_serial(Some("11:22:33:44:55:66".to_string()));
+            .require_cached_serial(Some("11:22:33:44:55:66"));
 
         let update = SettingsUpdate::from_json_str(r#"{"frequency": 525}"#)?;
         let outcome = client.write_settings(&update).await;
@@ -728,6 +754,48 @@ mod tests {
 
         let restart_err = client.restart_system().await.unwrap_err();
         assert!(restart_err.to_string().contains("expected cached serial"));
+
+        patch_mock.assert_async().await;
+        restart_mock.assert_async().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_missing_cached_serial_fails_closed_on_write_and_restart() -> Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/api/system/info")
+            .with_body(nerdqaxe_v1_0_info().to_string())
+            .create_async()
+            .await;
+        let patch_mock = server
+            .mock("PATCH", "/api/system")
+            .expect(0)
+            .create_async()
+            .await;
+        let restart_mock = server
+            .mock("POST", "/api/system/restart")
+            .expect(0)
+            .create_async()
+            .await;
+
+        for bad_serial in [None, Some(""), Some("AA\u{202e}BB")] {
+            let client = AxeOsClient::new(&server.url())?
+                .with_retry_delay(Duration::ZERO)
+                .require_cached_serial(bad_serial);
+            let update = SettingsUpdate::from_json_str(r#"{"frequency": 525}"#)?;
+            let outcome = client.write_settings(&update).await;
+            assert!(!outcome.is_updated());
+            assert!(
+                outcome
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("no usable serial number")
+            );
+            let err = client.restart_system().await.unwrap_err();
+            assert!(err.to_string().contains("no usable serial number"));
+        }
 
         patch_mock.assert_async().await;
         restart_mock.assert_async().await;

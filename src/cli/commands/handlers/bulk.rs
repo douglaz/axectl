@@ -333,7 +333,7 @@ async fn execute_restart(
 
     for device in devices {
         let client = AxeOsClient::new(&device.ip_address)?
-            .with_expected_serial(device.serial_number.clone());
+            .require_cached_serial(device.serial_number.as_deref());
         let message = command_error(client.restart_system().await);
         let success = message.is_none();
         if !success {
@@ -430,7 +430,7 @@ async fn write_to_devices(
     let mut results = Vec::new();
     for device in targets.devices {
         let client = AxeOsClient::new(&device.ip_address)?
-            .with_expected_serial(device.serial_number.clone());
+            .require_cached_serial(device.serial_number.as_deref());
         let outcome = client.write_settings(update).await;
         let result = DeviceWrite::new(
             &client,
@@ -710,7 +710,7 @@ async fn execute_update_bitcoin_address(
 
     for device in devices {
         let client = AxeOsClient::new(&device.ip_address)?
-            .with_expected_serial(device.serial_number.clone());
+            .require_cached_serial(device.serial_number.as_deref());
 
         // The current settings give the hostname for the worker name.
         let (outcome, pool_user) = match client.get_info_json_retrying().await {
@@ -790,7 +790,7 @@ mod tests {
                 name: format!("miner{index}"),
                 ip_address: device.address.clone(),
                 device_type: DeviceType::NerdqaxePlus,
-                serial_number: None,
+                serial_number: Some("F0:9E:9E:00:00:12".to_string()),
                 status: DeviceStatus::Online,
                 discovered_at: chrono::Utc::now(),
                 last_seen: chrono::Utc::now(),

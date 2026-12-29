@@ -65,7 +65,7 @@ pub async fn control(
     };
 
     let client = AxeOsClient::with_timeout(&device_info.ip_address, Duration::from_secs(60))?
-        .with_expected_serial(device_info.serial_number.clone());
+        .require_cached_serial(device_info.serial_number.as_deref());
 
     let result = match action {
         ControlAction::SetFanSpeed { speed, restart } => {
@@ -232,7 +232,7 @@ mod tests {
                 name: name.to_string(),
                 ip_address: fake.address.clone(),
                 device_type: DeviceType::NerdqaxePlus,
-                serial_number: None,
+                serial_number: Some("F0:9E:9E:00:00:12".to_string()),
                 status: DeviceStatus::Online,
                 discovered_at: chrono::Utc::now(),
                 last_seen: chrono::Utc::now(),

@@ -23,6 +23,7 @@ set -euo pipefail
 call="$*"
 echo "$call" >> "$S/log"
 [[ -z "${FAIL:-}" || "$call" != *"$FAIL"* ]] || { echo '{"message": "Server Error"}'; exit 1; }
+[[ -z "${FAIL_DIRECT:-}" || "$call" != *"$FAIL_DIRECT"* ]] || { echo '{"message": "Server Error"}'; exit 1; }
 filter=.
 for ((i = 1; i < $#; i++)); do [[ "${!i}" != --jq ]] || { j=$((i + 1)); filter="${!j}"; }; done
 upload() {
@@ -65,14 +66,14 @@ for name in $NAMES; do ! grep -qxF "$name" "$S"/assets/* 2>/dev/null || present=
 echo $((7 - present)) >> "$S/missing"
 STUB
 chmod +x "$T/stubs/gh"
-export S="$T/state" STATUS FAIL
+export S="$T/state" STATUS FAIL FAIL_DIRECT
 export NAMES="axectl-linux-aarch64.tar.gz axectl-linux-x86_64.tar.gz axectl-macos-aarch64.tar.gz \
 axectl-macos-x86_64.tar.gz axectl-windows-x86_64.zip axectl.sh checksums.txt"
 
 # with_release old: a release of an older build. with_release none: no release yet.
 with_release() {
     rm -rf "${S:?}"; mkdir -p "$S/assets"; echo 0 > "$S/next_id"; : > "$S/missing"
-    STATUS=ahead FAIL=
+    STATUS=ahead FAIL= FAIL_DIRECT=
     [[ "$1" == old ]] || return 0
     touch "$S/release"; echo old > "$S/tag"
     for name in $NAMES; do
@@ -134,12 +135,16 @@ check "keeps the old release when moving the tag fails" eval '[[ "$status" != 0 
 check "removes staged files when moving the tag fails" eval '! staged_files > /dev/null'
 
 with_release old; FAIL="-f name=axectl.sh"; publish
-check "reports a failed rename" test "$status" != 0
+check "recovers via direct upload when rename fails so no asset is missing" published
+check "leaves no staged files after rename fallback" eval '! staged_files > /dev/null'
+
+with_release old; FAIL="-f name=axectl.sh"; FAIL_DIRECT="release-files/axectl.sh"; publish
+check "reports when both rename and fallback upload fail" test "$status" != 0
 check "advances the tag before rename so older commits cannot downgrade" eval '[[ "$(cat "$S/tag")" == new ]]'
-check "removes the staged files when a rename fails" eval '! staged_files > /dev/null'
-FAIL=; STATUS=behind; publish
-check "refuses an older commit after a failed rename" eval '[[ "$status" != 0 ]]'
-FAIL=; STATUS=identical; publish
+check "removes the staged files when promotion fails" eval '! staged_files > /dev/null'
+FAIL=; FAIL_DIRECT=; STATUS=behind; publish
+check "refuses an older commit after a failed promotion" eval '[[ "$status" != 0 ]]'
+FAIL=; FAIL_DIRECT=; STATUS=identical; publish
 check "completes the release when the failed run is run again" published
 
 with_release none; publish
