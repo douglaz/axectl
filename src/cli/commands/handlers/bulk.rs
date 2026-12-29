@@ -1,13 +1,15 @@
 use super::config_view::print_config;
 use super::write_report::{DeviceWrite, finish, summary_json};
+use crate::api::address::ensure_payout_address;
+use crate::api::client::OTA_REFUSED;
 use crate::api::{
-    AxeOsClient, Device, DeviceFilter, DeviceStatus, DeviceType, SettingsUpdate, WriteOutcome,
+    AxeOsClient, CommandResult, Device, DeviceFilter, DeviceStatus, DeviceType, SettingsUpdate,
+    WriteOutcome,
 };
 use crate::cache::DeviceCache;
 use crate::cli::commands::{BulkAction, OutputFormat};
 use crate::output::{print_error, print_info, print_json, print_success, print_warning};
-use anyhow::Result;
-use futures::future::join_all;
+use anyhow::{Result, bail};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -17,6 +19,13 @@ pub async fn bulk(
     color: bool,
     cache_dir: Option<&Path>,
 ) -> Result<()> {
+    if matches!(
+        action,
+        BulkAction::UpdateFirmware { .. } | BulkAction::UpdateAxeOs { .. }
+    ) {
+        bail!(OTA_REFUSED);
+    }
+
     // Get cache directory, using default if not provided
     let cache_path = crate::cache::get_cache_dir(cache_dir)?;
     let cache_path_ref = cache_path.as_ref();
@@ -43,7 +52,7 @@ pub async fn bulk(
                 );
             }
         }
-        return Ok(());
+        bail!("No devices in cache");
     }
 
     // Filter devices based on action parameters
@@ -123,7 +132,7 @@ pub async fn bulk(
                 );
             }
         }
-        return Ok(());
+        bail!("No matching devices found");
     }
 
     // Refuse bad settings before asking for confirmation or touching any device.
@@ -132,6 +141,12 @@ pub async fn bulk(
             Some(SettingsUpdate::from_json_str(settings)?)
         }
         BulkAction::SetFanSpeed { speed, .. } => Some(SettingsUpdate::fan_speed(*speed)?),
+        BulkAction::UpdateBitcoinAddress {
+            bitcoin_address, ..
+        } => {
+            ensure_payout_address(bitcoin_address)?;
+            None
+        }
         _ => None,
     };
 
@@ -146,7 +161,19 @@ pub async fn bulk(
         BulkAction::WifiScan { .. } | BulkAction::ShowConfig { .. } => true, // WifiScan and ShowConfig don't need confirmation
     };
 
-    if !force && format == OutputFormat::Text {
+    // JSON output is for scripts, which cannot answer a prompt.
+    if !force && format == OutputFormat::Json {
+        let output = serde_json::json!({
+            "success": false,
+            "error": "Confirmation required, nothing was sent",
+            "message": "With --format json, add --force to confirm this change",
+            "timestamp": chrono::Utc::now()
+        });
+        print_json(&output, true)?;
+        bail!("Not confirmed: with --format json, add --force to confirm this change");
+    }
+
+    if !force {
         print_info(
             &format!(
                 "About to perform action on {count} device(s):",
@@ -178,7 +205,9 @@ pub async fn bulk(
 
     // Execute the action
     match action {
-        BulkAction::Restart { .. } => execute_restart(&target_devices, format, color).await,
+        BulkAction::Restart { .. } => {
+            execute_restart(&target_devices, &unmatched, format, color).await
+        }
         BulkAction::SetFanSpeed { speed, restart, .. } => {
             let update = match settings_update {
                 Some(update) => update,
@@ -206,12 +235,7 @@ pub async fn bulk(
             execute_update_settings(targets, &update, format, color).await
         }
         BulkAction::WifiScan { .. } => execute_wifi_scan(&target_devices, format, color).await,
-        BulkAction::UpdateFirmware {
-            firmware, parallel, ..
-        } => execute_update_firmware(&target_devices, &firmware, parallel, format, color).await,
-        BulkAction::UpdateAxeOs {
-            axeos, parallel, ..
-        } => execute_update_axeos(&target_devices, &axeos, parallel, format, color).await,
+        BulkAction::UpdateFirmware { .. } | BulkAction::UpdateAxeOs { .. } => bail!(OTA_REFUSED),
         BulkAction::ShowConfig { .. } => execute_show_config(&target_devices, format, color).await,
         BulkAction::UpdateBitcoinAddress {
             bitcoin_address,
@@ -228,10 +252,11 @@ pub async fn bulk(
     }
 }
 
-/// Addresses named with `--ip-address` on a settings write.
+/// Addresses named with `--ip-address` on a bulk control/settings action.
 fn requested_write_targets(action: &BulkAction) -> &[String] {
     match action {
-        BulkAction::SetFanSpeed { ip_addresses, .. }
+        BulkAction::Restart { ip_addresses, .. }
+        | BulkAction::SetFanSpeed { ip_addresses, .. }
         | BulkAction::UpdateSettings { ip_addresses, .. }
         | BulkAction::UpdateBitcoinAddress { ip_addresses, .. } => ip_addresses,
         _ => &[],
@@ -281,8 +306,21 @@ fn filter_devices(
     Ok(devices)
 }
 
+/// Why a command failed, if it did: it was not delivered, or the device refused it.
+fn command_error(result: Result<CommandResult>) -> Option<String> {
+    match result {
+        Ok(result) => (!result.success).then_some(result.message),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
 /// Execute restart on all target devices
-async fn execute_restart(devices: &[Device], format: OutputFormat, color: bool) -> Result<()> {
+async fn execute_restart(
+    devices: &[Device],
+    unmatched: &[String],
+    format: OutputFormat,
+    color: bool,
+) -> Result<()> {
     if format == OutputFormat::Text {
         print_info(
             &format!("Restarting {count} device(s)...", count = devices.len()),
@@ -291,13 +329,16 @@ async fn execute_restart(devices: &[Device], format: OutputFormat, color: bool) 
     }
 
     let mut results = Vec::new();
+    let mut failed = 0usize;
 
     for device in devices {
-        let client = AxeOsClient::new(&device.ip_address)?;
-        let result = client.restart_system().await;
-
-        let success = result.is_ok();
-        let message = result.as_ref().err().map(|e| e.to_string());
+        let client = AxeOsClient::new(&device.ip_address)?
+            .require_cached_serial(device.serial_number.as_deref());
+        let message = command_error(client.restart_system().await);
+        let success = message.is_none();
+        if !success {
+            failed += 1;
+        }
 
         if format == OutputFormat::Text {
             if success {
@@ -322,16 +363,33 @@ async fn execute_restart(devices: &[Device], format: OutputFormat, color: bool) 
         }));
     }
 
+    for ip in unmatched {
+        failed += 1;
+        let msg = "not found online in the device cache, nothing was sent (run 'axectl discover')";
+        if format == OutputFormat::Text {
+            print_error(&format!("✗ {ip} failed: {msg}"), color);
+        }
+        results.push(serde_json::json!({
+            "device": ip,
+            "ip": ip,
+            "success": false,
+            "error": msg
+        }));
+    }
+
     if format == OutputFormat::Json {
         let output = serde_json::json!({
             "action": "restart",
-            "total_devices": devices.len(),
+            "total_devices": results.len(),
             "results": results,
             "timestamp": chrono::Utc::now()
         });
         print_json(&output, true)?;
     }
 
+    if failed > 0 {
+        bail!("{failed} of {} device(s) failed to restart", results.len());
+    }
     Ok(())
 }
 
@@ -371,7 +429,8 @@ async fn write_to_devices(
 ) -> Result<Vec<DeviceWrite>> {
     let mut results = Vec::new();
     for device in targets.devices {
-        let client = AxeOsClient::new(&device.ip_address)?;
+        let client = AxeOsClient::new(&device.ip_address)?
+            .require_cached_serial(device.serial_number.as_deref());
         let outcome = client.write_settings(update).await;
         let result = DeviceWrite::new(
             &client,
@@ -523,6 +582,7 @@ async fn execute_wifi_scan(devices: &[Device], format: OutputFormat, color: bool
         }
     }
 
+    let failed = results.iter().filter(|r| r["success"] != true).count();
     if format == OutputFormat::Json {
         let output = serde_json::json!({
             "action": "wifi_scan",
@@ -533,160 +593,9 @@ async fn execute_wifi_scan(devices: &[Device], format: OutputFormat, color: bool
         print_json(&output, true)?;
     }
 
-    Ok(())
-}
-
-/// Execute firmware update on all target devices
-async fn execute_update_firmware(
-    devices: &[Device],
-    firmware: &str,
-    parallel: usize,
-    format: OutputFormat,
-    color: bool,
-) -> Result<()> {
-    if format == OutputFormat::Text {
-        print_info(
-            &format!(
-                "Updating firmware on {count} device(s) (max {parallel} parallel)...",
-                count = devices.len()
-            ),
-            color,
-        );
+    if failed > 0 {
+        bail!("{failed} of {} device(s) failed WiFi scan", devices.len());
     }
-
-    let mut results = Vec::new();
-
-    // Process in batches for parallel updates
-    for batch in devices.chunks(parallel) {
-        let mut batch_futures = Vec::new();
-
-        for device in batch {
-            let client = AxeOsClient::new(&device.ip_address)?;
-            let fw = firmware.to_string();
-            let name = device.name.clone();
-            let ip = device.ip_address.clone();
-
-            batch_futures.push(async move {
-                let result = client.update_firmware(&fw).await;
-                (name, ip, result)
-            });
-        }
-
-        let batch_results = join_all(batch_futures).await;
-
-        for (name, ip, result) in batch_results {
-            let success = result.is_ok();
-            let message = result.as_ref().err().map(|e| e.to_string());
-
-            if format == OutputFormat::Text {
-                if success {
-                    print_success(&format!("✓ {name} firmware update started"), color);
-                } else {
-                    print_error(
-                        &format!("✗ {name} failed: {msg}", msg = message.as_ref().unwrap()),
-                        color,
-                    );
-                }
-            }
-
-            results.push(serde_json::json!({
-                "device": name,
-                "ip": ip,
-                "success": success,
-                "error": message
-            }));
-        }
-    }
-
-    if format == OutputFormat::Json {
-        let output = serde_json::json!({
-            "action": "update_firmware",
-            "firmware": firmware,
-            "total_devices": devices.len(),
-            "parallel": parallel,
-            "results": results,
-            "timestamp": chrono::Utc::now()
-        });
-        print_json(&output, true)?;
-    }
-
-    Ok(())
-}
-
-/// Execute AxeOS update on all target devices
-async fn execute_update_axeos(
-    devices: &[Device],
-    axeos: &str,
-    parallel: usize,
-    format: OutputFormat,
-    color: bool,
-) -> Result<()> {
-    if format == OutputFormat::Text {
-        print_info(
-            &format!(
-                "Updating AxeOS on {count} device(s) (max {parallel} parallel)...",
-                count = devices.len()
-            ),
-            color,
-        );
-    }
-
-    let mut results = Vec::new();
-
-    // Process in batches for parallel updates
-    for batch in devices.chunks(parallel) {
-        let mut batch_futures = Vec::new();
-
-        for device in batch {
-            let client = AxeOsClient::new(&device.ip_address)?;
-            let axe = axeos.to_string();
-            let name = device.name.clone();
-            let ip = device.ip_address.clone();
-
-            batch_futures.push(async move {
-                let result = client.update_axeos(&axe).await;
-                (name, ip, result)
-            });
-        }
-
-        let batch_results = join_all(batch_futures).await;
-
-        for (name, ip, result) in batch_results {
-            let success = result.is_ok();
-            let message = result.as_ref().err().map(|e| e.to_string());
-
-            if format == OutputFormat::Text {
-                if success {
-                    print_success(&format!("✓ {name} AxeOS update started"), color);
-                } else {
-                    print_error(
-                        &format!("✗ {name} failed: {msg}", msg = message.as_ref().unwrap()),
-                        color,
-                    );
-                }
-            }
-
-            results.push(serde_json::json!({
-                "device": name,
-                "ip": ip,
-                "success": success,
-                "error": message
-            }));
-        }
-    }
-
-    if format == OutputFormat::Json {
-        let output = serde_json::json!({
-            "action": "update_axeos",
-            "axeos": axeos,
-            "total_devices": devices.len(),
-            "parallel": parallel,
-            "results": results,
-            "timestamp": chrono::Utc::now()
-        });
-        print_json(&output, true)?;
-    }
-
     Ok(())
 }
 
@@ -750,6 +659,7 @@ async fn execute_show_config(devices: &[Device], format: OutputFormat, color: bo
         }
     }
 
+    let failed = results.iter().filter(|r| r["success"] != true).count();
     if format == OutputFormat::Json {
         let output = serde_json::json!({
             "action": "show_config",
@@ -767,6 +677,9 @@ async fn execute_show_config(devices: &[Device], format: OutputFormat, color: bo
         );
     }
 
+    if failed > 0 {
+        bail!("{failed} of {} device(s) failed show-config", devices.len());
+    }
     Ok(())
 }
 
@@ -796,7 +709,8 @@ async fn execute_update_bitcoin_address(
     let mut results = Vec::new();
 
     for device in devices {
-        let client = AxeOsClient::new(&device.ip_address)?;
+        let client = AxeOsClient::new(&device.ip_address)?
+            .require_cached_serial(device.serial_number.as_deref());
 
         // The current settings give the hostname for the worker name.
         let (outcome, pool_user) = match client.get_info_json_retrying().await {
@@ -867,6 +781,8 @@ mod tests {
     use crate::api::fake_device::{FakeDevice, FakeFirmware, nerdqaxe_v1_0_info};
     use serde_json::json;
 
+    const PAYOUT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+
     fn save_cache(dir: &Path, devices: &[&FakeDevice]) -> Result<()> {
         let mut cache = DeviceCache::new();
         for (index, device) in devices.iter().enumerate() {
@@ -874,7 +790,7 @@ mod tests {
                 name: format!("miner{index}"),
                 ip_address: device.address.clone(),
                 device_type: DeviceType::NerdqaxePlus,
-                serial_number: None,
+                serial_number: Some("F0:9E:9E:00:00:12".to_string()),
                 status: DeviceStatus::Online,
                 discovered_at: chrono::Utc::now(),
                 last_seen: chrono::Utc::now(),
@@ -886,13 +802,50 @@ mod tests {
 
     fn update_bitcoin_address(devices: &[&FakeDevice], restart: bool) -> BulkAction {
         BulkAction::UpdateBitcoinAddress {
-            bitcoin_address: "bc1qnew".to_string(),
+            bitcoin_address: PAYOUT.to_string(),
             device_types: Vec::new(),
             ip_addresses: devices.iter().map(|d| d.address.clone()).collect(),
             all: false,
             force: true,
             restart,
         }
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_writes_fail_before_any_device_is_contacted() -> Result<()> {
+        let device = FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::NerdQaxeV1_0).await?;
+        let dir = tempfile::tempdir()?;
+        save_cache(dir.path(), &[&device])?;
+        let update_settings = |settings: &str| BulkAction::UpdateSettings {
+            settings: settings.to_string(),
+            device_types: Vec::new(),
+            ip_addresses: Vec::new(),
+            all: true,
+            force: true,
+            restart: false,
+        };
+        let mut actions = vec![
+            update_settings(r#"{"coreVoltage": 65535, "frequency": 600}"#),
+            update_settings(r#"{"coreVoltage": 1150, "frequency": 100000}"#),
+            update_settings(r#"{"overheat_temp": 9999}"#),
+            update_settings(r#"{"stratumURL": "", "stratumPort": 3333}"#),
+        ];
+        for address in ["", "bc1qnew"] {
+            let mut action = update_bitcoin_address(&[&device], false);
+            if let BulkAction::UpdateBitcoinAddress {
+                bitcoin_address, ..
+            } = &mut action
+            {
+                *bitcoin_address = address.to_string();
+            }
+            actions.push(action);
+        }
+        for action in actions {
+            let result = bulk(action, OutputFormat::Json, false, Some(dir.path())).await;
+            assert!(result.is_err());
+        }
+        assert!(device.patches()?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -934,7 +887,7 @@ mod tests {
 
         assert_eq!(
             device.patches()?,
-            vec![json!({"stratumUser": "bc1qnew.nerdqaxe12"})]
+            vec![json!({"stratumUser": format!("{PAYOUT}.nerdqaxe12")})]
         );
         assert_eq!(device.restarts()?, 0);
         Ok(())
@@ -957,7 +910,10 @@ mod tests {
         .await;
 
         assert!(result.is_err());
-        assert_eq!(applies.info()?["stratumUser"], json!("bc1qnew.nerdqaxe12"));
+        assert_eq!(
+            applies.info()?["stratumUser"],
+            json!(format!("{PAYOUT}.nerdqaxe12"))
+        );
         assert_eq!(applies.restarts()?, 1);
         assert_eq!(ignores.restarts()?, 0);
         Ok(())
@@ -1081,5 +1037,31 @@ mod tests {
         assert_eq!(info["stratumPort"], json!(3333));
         assert_eq!(info["frequency"], json!(575));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json_format_needs_force_to_change_a_device() -> Result<()> {
+        let device = FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::NerdQaxeV1_0).await?;
+        let dir = tempfile::tempdir()?;
+        save_cache(dir.path(), &[&device])?;
+        let restart = |force| BulkAction::Restart {
+            device_types: Vec::new(),
+            ip_addresses: Vec::new(),
+            all: true,
+            force,
+        };
+        let run = |action| bulk(action, OutputFormat::Json, false, Some(dir.path()));
+
+        assert!(run(restart(false)).await.is_err());
+        assert_eq!(device.restarts()?, 0);
+        run(restart(true)).await?;
+        assert_eq!(device.restarts()?, 1);
+        // Reading needs no confirmation.
+        run(BulkAction::ShowConfig {
+            device_types: Vec::new(),
+            ip_addresses: Vec::new(),
+            all: true,
+        })
+        .await
     }
 }

@@ -1,5 +1,5 @@
-use anyhow::{Context, Result, anyhow, bail};
-use reqwest::{Client, ClientBuilder};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use reqwest::{Client, ClientBuilder, Response, redirect::Policy};
 use std::time::Duration;
 use url::Url;
 
@@ -9,12 +9,56 @@ use super::settings::{FieldResult, SettingsUpdate, WriteOutcome};
 /// Attempts for reads around a settings write, and for reading back a value that settles late.
 const REQUEST_ATTEMPTS: u32 = 3;
 
+/// Far above any real answer, and small enough that a rogue host cannot exhaust the memory.
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// The update endpoints take the image itself as the request body. axectl used to send them a
+/// JSON object with the URL, which a device can write to flash in place of the image.
+pub const OTA_REFUSED: &str = "Firmware and AxeOS updates are not supported, nothing was sent: \
+     axectl cannot upload an image yet. Use the web page of the device instead";
+
+/// Read an answer of limited size.
+async fn read_body(mut response: Response) -> Result<String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("Failed to read the answer of the device")?
+    {
+        ensure!(
+            body.len() + chunk.len() <= MAX_RESPONSE_BYTES,
+            "The answer of the device is larger than {MAX_RESPONSE_BYTES} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The start of an error answer, safe to print.
+async fn error_text(response: Response) -> String {
+    match read_body(response).await {
+        Ok(body) => clean_text(&body).chars().take(200).collect(),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum IdentityCheck {
+    /// Direct client (e.g. unit tests): no cached serial requirement.
+    Unchecked,
+    /// Cache-selected mutation: live `/api/system/info` must report this normalized serial.
+    Require(String),
+    /// Cache-selected mutation where the cache entry lacks a usable serial: fail closed.
+    MissingCachedSerial,
+}
+
 #[derive(Debug, Clone)]
 pub struct AxeOsClient {
     client: Client,
     base_url: String,
     timeout: Duration,
     retry_delay: Duration,
+    identity: IdentityCheck,
 }
 
 impl AxeOsClient {
@@ -35,6 +79,9 @@ impl AxeOsClient {
         let client = ClientBuilder::new()
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(5))
+            // Following a redirect would take requests, passwords included, to a host the user
+            // did not choose.
+            .redirect(Policy::none())
             .user_agent("axectl/0.1.0")
             .build()
             .context("Failed to create HTTP client")?;
@@ -44,6 +91,7 @@ impl AxeOsClient {
             base_url,
             timeout,
             retry_delay: Duration::from_secs(2),
+            identity: IdentityCheck::Unchecked,
         })
     }
 
@@ -51,6 +99,50 @@ impl AxeOsClient {
     pub fn with_retry_delay(mut self, retry_delay: Duration) -> Self {
         self.retry_delay = retry_delay;
         self
+    }
+
+    /// Require the live device at this address to match the cached `serial` before any mutating
+    /// write or restart. Fails closed when the cached entry has no usable serial so a stale cache
+    /// entry cannot send credentials or hardware settings to another miner after DHCP reassignment.
+    pub fn require_cached_serial(mut self, serial: Option<&str>) -> Self {
+        self.identity = match serial.and_then(crate::cache::normalize_serial) {
+            Some(valid) => IdentityCheck::Require(valid.to_string()),
+            None => IdentityCheck::MissingCachedSerial,
+        };
+        self
+    }
+
+    /// Fail closed if this client requires a cached serial number and either the cache lacks one
+    /// or the live `/api/system/info` response does not match it.
+    fn verify_identity(&self, current: &serde_json::Value) -> Result<()> {
+        let expected = match &self.identity {
+            IdentityCheck::Unchecked => return Ok(()),
+            IdentityCheck::MissingCachedSerial => {
+                bail!(
+                    "cached device at {url} has no usable serial number, nothing was sent (run 'axectl discover')",
+                    url = clean_text(&self.base_url)
+                );
+            }
+            IdentityCheck::Require(expected) => expected.as_str(),
+        };
+        let actual = current
+            .get("macAddr")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::cache::normalize_serial);
+        match actual {
+            Some(found) if found.eq_ignore_ascii_case(expected) => Ok(()),
+            Some(found) => bail!(
+                "device at {url} reports serial '{found}', expected cached serial '{expected}', nothing was sent (run 'axectl discover')",
+                url = clean_text(&self.base_url),
+                found = clean_text(found),
+                expected = clean_text(expected),
+            ),
+            None => bail!(
+                "device at {url} did not report a valid serial number (expected '{expected}'), nothing was sent (run 'axectl discover')",
+                url = clean_text(&self.base_url),
+                expected = clean_text(expected),
+            ),
+        }
     }
 
     // Test if the device is reachable and running AxeOS
@@ -63,154 +155,56 @@ impl AxeOsClient {
         }
     }
 
-    // Get system information with device type detection
-    pub async fn get_system_info(&self) -> Result<SystemInfoResponse> {
-        let url = format!("{}/api/system/info", self.base_url);
-
+    /// The body of a successful answer to a GET request.
+    async fn get(&self, path: &str) -> Result<String> {
         let response = self
             .client
-            .get(&url)
+            .get(format!("{base}{path}", base = self.base_url))
             .send()
             .await
             .context("Failed to send request to device")?;
+        let status = response.status();
+        ensure!(status.is_success(), "HTTP error: {status}");
+        read_body(response).await
+    }
 
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
+    async fn get_device(&self) -> Result<DeviceResponse> {
+        DeviceResponse::from_json(&self.get("/api/system/info").await?)
+            .context("Failed to parse device response")
+    }
 
-        let json_text = response
-            .text()
-            .await
-            .context("Failed to get response text")?;
-
-        // Parse using device detection
-        let device_response =
-            DeviceResponse::from_json(&json_text).context("Failed to parse device response")?;
-
-        Ok(device_response.to_unified_info())
+    // Get system information with device type detection
+    pub async fn get_system_info(&self) -> Result<SystemInfoResponse> {
+        Ok(self.get_device().await?.to_unified_info())
     }
 
     /// Get complete device info with proper device type detection
     pub async fn get_complete_device_info(&self) -> Result<(SystemInfoResponse, DeviceType)> {
-        let url = format!("{}/api/system/info", self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send request to device")?;
-
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
-
-        let json_text = response
-            .text()
-            .await
-            .context("Failed to get response text")?;
-
-        // Parse using device detection
-        let device_response =
-            DeviceResponse::from_json(&json_text).context("Failed to parse device response")?;
-
-        let device_type = device_response.get_device_type();
-        let system_info = device_response.to_unified_info();
-
-        Ok((system_info, device_type))
+        let device = self.get_device().await?;
+        Ok((device.to_unified_info(), device.get_device_type()))
     }
 
     // Get system statistics with device type detection
     pub async fn get_system_stats(&self) -> Result<SystemStatsResponse> {
-        let url = format!("{}/api/system/info", self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send request to device")?;
-
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
-
-        let json_text = response
-            .text()
-            .await
-            .context("Failed to get response text")?;
-
-        // Parse using device detection
-        let device_response =
-            DeviceResponse::from_json(&json_text).context("Failed to parse device response")?;
-
-        Ok(device_response.to_unified_stats())
+        Ok(self.get_device().await?.to_unified_stats())
     }
 
     // Get dashboard statistics (usually more detailed)
     pub async fn get_dashboard_stats(&self) -> Result<SystemStatsResponse> {
-        let url = format!("{}/api/system/statistics/dashboard", self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send request to device")?;
-
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
-
-        let stats: SystemStatsResponse = response
-            .json()
-            .await
-            .context("Failed to parse dashboard stats response")?;
-
-        Ok(stats)
+        parse_untrusted_json(&self.get("/api/system/statistics/dashboard").await?)
+            .context("Failed to parse dashboard stats response")
     }
 
     // Get ASIC information
     pub async fn get_asic_info(&self) -> Result<AsicResponse> {
-        let url = format!("{}/api/system/asic", self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send request to device")?;
-
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
-
-        let asic: AsicResponse = response
-            .json()
-            .await
-            .context("Failed to parse ASIC info response")?;
-
-        Ok(asic)
+        parse_untrusted_json(&self.get("/api/system/asic").await?)
+            .context("Failed to parse ASIC info response")
     }
 
-    /// Raw `/api/system/info` answer, as the firmware sent it.
+    /// Raw `/api/system/info` answer, as the firmware sent it. Its text can hold control
+    /// characters: settings are compared with it and parts of it are sent back.
     pub async fn get_info_json(&self) -> Result<serde_json::Value> {
-        let url = format!("{base}/api/system/info", base = self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send request to device")?;
-
-        if !response.status().is_success() {
-            bail!("HTTP error: {status}", status = response.status());
-        }
-
-        response
-            .json()
-            .await
+        serde_json::from_str(&self.get("/api/system/info").await?)
             .context("Failed to parse device info response")
     }
 
@@ -240,7 +234,7 @@ impl AxeOsClient {
                     if status.is_success() {
                         return Ok(());
                     }
-                    let error_text = response.text().await.unwrap_or_default();
+                    let error_text = error_text(response).await;
                     bail!("device answered HTTP {status}: {error_text}");
                 }
                 Err(e) if e.is_connect() && attempt < REQUEST_ATTEMPTS => {
@@ -270,7 +264,13 @@ impl AxeOsClient {
         current: &serde_json::Value,
         update: &SettingsUpdate,
     ) -> WriteOutcome {
-        let body = update.patch_body(current);
+        if let Err(e) = self.verify_identity(current) {
+            return WriteOutcome::error(format!("{e:#}"));
+        }
+        let body = match update.patch_body(current) {
+            Ok(body) => body,
+            Err(e) => return WriteOutcome::error(format!("{e:#}")),
+        };
 
         if let Err(e) = self.patch_settings(&body).await {
             return WriteOutcome::error(format!("write failed: {e:#}"));
@@ -300,6 +300,19 @@ impl AxeOsClient {
 
     // Restart the system
     pub async fn restart_system(&self) -> Result<CommandResult> {
+        match &self.identity {
+            IdentityCheck::Unchecked => {}
+            IdentityCheck::MissingCachedSerial => {
+                self.verify_identity(&serde_json::Value::Null)?;
+            }
+            IdentityCheck::Require(_) => {
+                let current = self
+                    .get_info_json_retrying()
+                    .await
+                    .context("could not verify device identity before restart, nothing was sent")?;
+                self.verify_identity(&current)?;
+            }
+        }
         let url = format!("{}/api/system/restart", self.base_url);
 
         let response = self
@@ -317,13 +330,11 @@ impl AxeOsClient {
                 timestamp: chrono::Utc::now(),
             }
         } else {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
+            let status = response.status();
+            let error_text = error_text(response).await;
             CommandResult {
                 success: false,
-                message: format!("Failed to restart system: {error_text}"),
+                message: format!("Failed to restart system: HTTP {status}: {error_text}"),
                 data: None,
                 timestamp: chrono::Utc::now(),
             }
@@ -334,103 +345,18 @@ impl AxeOsClient {
 
     // Scan for WiFi networks
     pub async fn scan_wifi(&self) -> Result<WifiScanResponse> {
-        let url = format!("{}/api/system/wifi/scan", self.base_url);
-
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send WiFi scan request to device")?;
-
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP error: {}", response.status()));
-        }
-
-        let scan_result: WifiScanResponse = response
-            .json()
-            .await
-            .context("Failed to parse WiFi scan response")?;
-
-        Ok(scan_result)
+        parse_untrusted_json(&self.get("/api/system/wifi/scan").await?)
+            .context("Failed to parse WiFi scan response")
     }
 
-    // Update firmware via OTA
-    pub async fn update_firmware(&self, firmware_url: &str) -> Result<CommandResult> {
-        let url = format!("{}/api/system/OTA", self.base_url);
-
-        let body = serde_json::json!({
-            "url": firmware_url
-        });
-
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .context("Failed to send firmware update request to device")?;
-
-        let result = if response.status().is_success() {
-            CommandResult {
-                success: true,
-                message: "Firmware update initiated".to_string(),
-                data: Some(serde_json::json!({"firmware_url": firmware_url})),
-                timestamp: chrono::Utc::now(),
-            }
-        } else {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            CommandResult {
-                success: false,
-                message: format!("Failed to update firmware: {error_text}"),
-                data: None,
-                timestamp: chrono::Utc::now(),
-            }
-        };
-
-        Ok(result)
+    /// Refused: see `OTA_REFUSED`.
+    pub async fn update_firmware(&self, _firmware_url: &str) -> Result<CommandResult> {
+        bail!(OTA_REFUSED)
     }
 
-    // Update AxeOS web interface
-    pub async fn update_axeos(&self, axeos_url: &str) -> Result<CommandResult> {
-        let url = format!("{}/api/system/OTAWWW", self.base_url);
-
-        let body = serde_json::json!({
-            "url": axeos_url
-        });
-
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .context("Failed to send AxeOS update request to device")?;
-
-        let result = if response.status().is_success() {
-            CommandResult {
-                success: true,
-                message: "AxeOS update initiated".to_string(),
-                data: Some(serde_json::json!({"axeos_url": axeos_url})),
-                timestamp: chrono::Utc::now(),
-            }
-        } else {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            CommandResult {
-                success: false,
-                message: format!("Failed to update AxeOS: {error_text}"),
-                data: None,
-                timestamp: chrono::Utc::now(),
-            }
-        };
-
-        Ok(result)
+    /// Refused: see `OTA_REFUSED`.
+    pub async fn update_axeos(&self, _axeos_url: &str) -> Result<CommandResult> {
+        bail!(OTA_REFUSED)
     }
 
     /// Switch the device to manual fan control at `speed_percent`, verified by read-back.
@@ -500,7 +426,7 @@ mod tests {
             let client = AxeOsClient::new("http://example.com").unwrap();
             let result = client.set_fan_speed(150).await.unwrap();
             assert!(!result.success);
-            assert!(result.message.contains("must be between 0 and 100"));
+            assert!(result.message.contains("must be between 20 and 100"));
         });
     }
 
@@ -741,5 +667,138 @@ mod tests {
 
         mock.assert_async().await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_updates_are_refused_before_any_request() -> Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let any = server
+            .mock("POST", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let client = AxeOsClient::new(&server.url())?;
+
+        assert!(client.update_firmware("http://x/esp.bin").await.is_err());
+        assert!(client.update_axeos("http://x/www.bin").await.is_err());
+        any.assert_async().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_redirects_are_not_followed() -> Result<()> {
+        let other = FakeDevice::start(nerdqaxe_v1_0_info(), FakeFirmware::NerdQaxeV1_0).await?;
+        let mut server = mockito::Server::new_async().await;
+        for (method, path) in [
+            ("GET", "/api/system/info"),
+            ("PATCH", "/api/system"),
+            ("POST", "/api/system/restart"),
+        ] {
+            server
+                .mock(method, path)
+                .with_status(307)
+                .with_header("location", &format!("{url}{path}", url = other.url))
+                .create_async()
+                .await;
+        }
+        let client = AxeOsClient::new(&server.url())?.with_retry_delay(Duration::ZERO);
+
+        assert!(!client.health_check().await?);
+        assert!(client.get_complete_device_info().await.is_err());
+        let update = SettingsUpdate::from_json_str(r#"{"wifiPass": "secret"}"#)?;
+        assert!(
+            client
+                .patch_settings(&update.patch_body(&json!({}))?)
+                .await
+                .is_err()
+        );
+        assert!(!client.restart_system().await?.success);
+        assert!(other.patches()?.is_empty());
+        assert_eq!(other.restarts()?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_identity_mismatch_refuses_write_and_restart() -> Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/api/system/info")
+            .with_body(nerdqaxe_v1_0_info().to_string())
+            .create_async()
+            .await;
+        let patch_mock = server
+            .mock("PATCH", "/api/system")
+            .expect(0)
+            .create_async()
+            .await;
+        let restart_mock = server
+            .mock("POST", "/api/system/restart")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let client = AxeOsClient::new(&server.url())?
+            .with_retry_delay(Duration::ZERO)
+            .require_cached_serial(Some("11:22:33:44:55:66"));
+
+        let update = SettingsUpdate::from_json_str(r#"{"frequency": 525}"#)?;
+        let outcome = client.write_settings(&update).await;
+        assert!(!outcome.is_updated());
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("expected cached serial")
+        );
+
+        let restart_err = client.restart_system().await.unwrap_err();
+        assert!(restart_err.to_string().contains("expected cached serial"));
+
+        patch_mock.assert_async().await;
+        restart_mock.assert_async().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_missing_cached_serial_fails_closed_on_write_and_restart() -> Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/api/system/info")
+            .with_body(nerdqaxe_v1_0_info().to_string())
+            .create_async()
+            .await;
+        let patch_mock = server
+            .mock("PATCH", "/api/system")
+            .expect(0)
+            .create_async()
+            .await;
+        let restart_mock = server
+            .mock("POST", "/api/system/restart")
+            .expect(0)
+            .create_async()
+            .await;
+
+        for bad_serial in [None, Some(""), Some("AA\u{202e}BB")] {
+            let client = AxeOsClient::new(&server.url())?
+                .with_retry_delay(Duration::ZERO)
+                .require_cached_serial(bad_serial);
+            let update = SettingsUpdate::from_json_str(r#"{"frequency": 525}"#)?;
+            let outcome = client.write_settings(&update).await;
+            assert!(!outcome.is_updated());
+            assert!(
+                outcome
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("no usable serial number")
+            );
+            let err = client.restart_system().await.unwrap_err();
+            assert!(err.to_string().contains("no usable serial number"));
+        }
+
+        patch_mock.assert_async().await;
+        restart_mock.assert_async().await;
+        Ok(())
     }
 }

@@ -15,8 +15,9 @@
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashSet};
 
-use super::models::CommandResult;
+use super::models::{CommandResult, clean_text};
 
 /// A JSON object of firmware setting names to values.
 pub type SettingsMap = Map<String, Value>;
@@ -155,14 +156,37 @@ const STRING_KEYS: &[&str] = &[
     "fallbackStratumPassword",
 ];
 
-/// Keys whose value must be a whole number, with the largest value the firmware stores.
-const INTEGER_KEYS: &[(&str, u64)] = &[
-    ("stratumPort", 65535),
-    ("fallbackStratumPort", 65535),
-    ("coreVoltage", 65535),
-    ("fanspeed", 100),
-    ("manualFanSpeed", 100),
+/// Keys, including fields of `fans` entries, whose value must be a whole number, with the
+/// smallest and largest value axectl sends. The voltage and temperature ranges leave room
+/// around the stock settings of the supported boards; they are not a tuning recommendation.
+const INTEGER_KEYS: &[(&str, u64, u64)] = &[
+    ("stratumPort", 1, 65535),
+    ("fallbackStratumPort", 1, 65535),
+    // mV
+    ("coreVoltage", 900, 1300),
+    // percent
+    ("fanspeed", MIN_FAN_PERCENT, 100),
+    ("manualFanSpeed", MIN_FAN_PERCENT, 100),
+    ("minFanSpeed", MIN_FAN_PERCENT, 100),
+    ("manualSpeed", MIN_FAN_PERCENT, 100),
+    // °C at which the firmware shuts the miner down
+    ("overheat_temp", 40, 85),
+    ("overheatTemp", 40, 85),
+    // °C the automatic fan control aims for
+    ("temptarget", 35, 75),
+    ("pidTargetTemp", 35, 75),
+    ("targetTemp", 35, 75),
 ];
+
+/// Lowest fan percentage axectl sends. Many 4-wire fans stall below about 20 %. That is a rule of
+/// thumb, not a value measured on these boards.
+const MIN_FAN_PERCENT: u64 = 20;
+
+/// ASIC frequencies axectl sends, in MHz.
+const FREQUENCY_MHZ: std::ops::RangeInclusive<f64> = 50.0..=1000.0;
+
+/// Largest PID gain NerdQAxe++ v1.1 represents (scaled by 100 into uint16_t).
+const MAX_PID_GAIN: f64 = 655.35;
 
 /// Write-only keys: never shown in output and never present in `/api/system/info`.
 const SECRET_KEYS: &[&str] = &["wifiPass", "stratumPassword", "fallbackStratumPassword"];
@@ -243,6 +267,8 @@ impl SettingsUpdate {
         };
         ensure!(!object.is_empty(), "No settings given");
 
+        // An empty fallback URL turns the fallback pool off, so its other fields may be blank.
+        let clears_fallback = object.get("fallbackStratumURL") == Some(&json!(""));
         let mut problems = Vec::new();
         for (key, val) in object {
             if let Some((_, replacement)) = ALIASES.iter().find(|(alias, _)| alias == key) {
@@ -257,7 +283,13 @@ impl SettingsUpdate {
                 ));
                 continue;
             }
-            if let Some(problem) = check_value_type(key, val) {
+            if clears_fallback
+                && key.starts_with("fallbackStratum")
+                && (val == &json!("") || val == &json!(0))
+            {
+                continue;
+            }
+            if let Some(problem) = check_value(key, val) {
                 problems.push(problem);
             }
         }
@@ -273,6 +305,13 @@ impl SettingsUpdate {
             .count();
         if fan_keys > 1 {
             problems.push("give the manual fan speed once ('fanspeed' or 'manualFanSpeed')".into());
+        }
+        // Otherwise the fan runs at whatever speed the device has stored, which can be 0.
+        let manual = object
+            .get("autofanspeed")
+            .is_some_and(|v| v == &json!(0) || v == &json!(false));
+        if manual && fan_keys == 0 {
+            problems.push("manual fan control (autofanspeed 0) also needs 'fanspeed'".into());
         }
         if !problems.is_empty() {
             bail!(
@@ -302,8 +341,8 @@ impl SettingsUpdate {
     /// Switch to manual fan control at a fixed percentage.
     pub fn fan_speed(percent: u8) -> Result<Self> {
         ensure!(
-            percent <= 100,
-            "Fan speed must be between 0 and 100 percent"
+            (MIN_FAN_PERCENT..=100).contains(&u64::from(percent)),
+            "Fan speed must be between {MIN_FAN_PERCENT} and 100 percent"
         );
         let mut values = SettingsMap::new();
         values.insert("autofanspeed".to_string(), json!(0));
@@ -334,16 +373,58 @@ impl SettingsUpdate {
             .collect()
     }
 
+    /// Target pool slot for a flat stratum key, preferring an index changed in this same write.
+    fn target_pool_index(&self, target: PoolTarget, info: &Value) -> u64 {
+        let (index_key, default_index) = match target {
+            PoolTarget::Primary => ("primaryPoolIndex", 0),
+            PoolTarget::Fallback => ("secondaryPoolIndex", 1),
+        };
+        self.values
+            .get(index_key)
+            .and_then(Value::as_u64)
+            .or_else(|| info.get(index_key).and_then(Value::as_u64))
+            .unwrap_or(default_index)
+    }
+
     /// Build the PATCH body for one device, from its current `/api/system/info` answer.
-    pub fn patch_body(&self, info: &Value) -> Value {
+    pub fn patch_body(&self, info: &Value) -> Result<Value> {
         let dialect = Dialect::detect(info);
+        if dialect.pools_array && self.values.get("fallbackStratumURL") == Some(&json!("")) {
+            bail!(
+                "clearing 'fallbackStratumURL' with \"\" is not supported on AxeOS v2.15+                  (pools array firmware); nothing was sent"
+            );
+        }
+
         let mut body = SettingsMap::new();
         let mut primary = SettingsMap::new();
         let mut secondary = SettingsMap::new();
+        let mut explicit_pools: Option<Vec<Value>> = None;
 
         for (key, value) in &self.values {
             if FAN_KEYS.contains(&key.as_str()) {
                 body.insert(dialect.manual_fan_key.to_string(), value.clone());
+            } else if key == "pools"
+                && let Some(entries) = value.as_array()
+            {
+                let mut merged = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let Some(fields) = entry.as_object() else {
+                        merged.push(entry.clone());
+                        continue;
+                    };
+                    let Some(id) = fields.get("id").and_then(Value::as_u64) else {
+                        merged.push(entry.clone());
+                        continue;
+                    };
+                    let mut overrides = SettingsMap::new();
+                    for (k, v) in fields {
+                        if k != "id" {
+                            overrides.insert(k.clone(), v.clone());
+                        }
+                    }
+                    merged.push(pool_entry(info, id, overrides));
+                }
+                explicit_pools = Some(merged);
             } else if dialect.pools_array
                 && let Some((target, field)) = pool_target(key)
             {
@@ -356,31 +437,49 @@ impl SettingsUpdate {
             }
         }
 
-        let mut pools = Vec::new();
-        for (overrides, index_key, default_index) in [
-            (primary, "primaryPoolIndex", 0),
-            (secondary, "secondaryPoolIndex", 1),
-        ] {
-            if overrides.is_empty() {
-                continue;
-            }
-            let index = info
-                .get(index_key)
-                .and_then(Value::as_u64)
-                .unwrap_or(default_index);
-            pools.push(pool_entry(info, index, overrides));
-        }
-        if !pools.is_empty() {
+        if let Some(pools) = explicit_pools {
             body.insert("pools".to_string(), Value::Array(pools));
+        } else {
+            let mut by_slot: BTreeMap<u64, SettingsMap> = BTreeMap::new();
+            for (overrides, target) in [
+                (primary, PoolTarget::Primary),
+                (secondary, PoolTarget::Fallback),
+            ] {
+                if overrides.is_empty() {
+                    continue;
+                }
+                let index = self.target_pool_index(target, info);
+                let slot = by_slot.entry(index).or_default();
+                for (field, val) in overrides {
+                    if let Some(existing) = slot.get(&field)
+                        && existing != &val
+                    {
+                        bail!(
+                            "conflicting primary and fallback values for pool slot {index}                              field '{field}', nothing was sent"
+                        );
+                    }
+                    slot.insert(field, val);
+                }
+            }
+            if !by_slot.is_empty() {
+                let pools = by_slot
+                    .into_iter()
+                    .map(|(index, overrides)| pool_entry(info, index, overrides))
+                    .collect();
+                body.insert("pools".to_string(), Value::Array(pools));
+            }
         }
-        Value::Object(body)
+        Ok(Value::Object(body))
     }
 
     /// Compare what was written with what the device now reports.
     pub fn check(&self, info: &Value) -> Vec<FieldCheck> {
         self.values
             .iter()
-            .map(|(key, sent)| check_field(key, sent, info))
+            .map(|(key, sent)| {
+                let slot = pool_target(key).map(|(t, _)| self.target_pool_index(t, info));
+                check_field(key, sent, slot, info)
+            })
             .collect()
     }
 
@@ -389,14 +488,18 @@ impl SettingsUpdate {
     pub fn check_against(&self, before: &Value, after: &Value) -> Vec<FieldCheck> {
         let mut checks = self.check(after);
         for check in &mut checks {
-            check.changed = reported_value(&check.key, before) != reported_value(&check.key, after);
+            let slot_after = pool_target(&check.key).map(|(t, _)| self.target_pool_index(t, after));
+            let slot_before =
+                pool_target(&check.key).map(|(t, _)| self.target_pool_index(t, before));
+            check.changed = reported_value(&check.key, slot_before, before)
+                != reported_value(&check.key, slot_after, after);
             if check.result != FieldResult::Applied || check.note.is_some() {
                 continue;
             }
             let Some(sent) = self.values.get(&check.key) else {
                 continue;
             };
-            let unchanged = reported_value(&check.key, before)
+            let unchanged = reported_value(&check.key, slot_before, before)
                 .is_some_and(|old| values_match(&check.key, sent, old));
             if unchanged {
                 check.note = Some("it already had this value".to_string());
@@ -456,12 +559,16 @@ fn pool_entry(info: &Value, index: u64, overrides: SettingsMap) -> Value {
     Value::Object(entry)
 }
 
-/// Problems with the keys of each object in a `pools` or `fans` array.
+/// Problems with the fields of each object in a `pools` or `fans` array.
 fn check_entries(key: &str, value: &Value) -> Option<String> {
     let Some(entries) = value.as_array() else {
         return Some(format!("'{key}' must be an array of objects"));
     };
+    if entries.is_empty() {
+        return Some(format!("'{key}' must have at least one entry"));
+    }
     let mut problems = Vec::new();
+    let mut seen_pool_ids = HashSet::new();
     for (position, entry) in entries.iter().enumerate() {
         let Some(fields) = entry.as_object() else {
             problems.push(format!("'{key}' entry {position} must be an object"));
@@ -476,36 +583,109 @@ fn check_entries(key: &str, value: &Value) -> Option<String> {
                 problems.push(format!(
                     "'{field}' in '{key}' entry {position} is not a field the firmware reads"
                 ));
-            } else if key == "fans" && field == "pid" {
+            } else if field == "pid" {
                 match field_value.as_object() {
-                    Some(pid) => problems.extend(
-                        pid.keys()
-                            .filter(|k| !FAN_PID_FIELDS.contains(&k.as_str()))
-                            .map(|k| format!("'{k}' in '{key}' entry {position} pid is not a field the firmware reads")),
-                    ),
+                    Some(pid) => problems.extend(pid.iter().filter_map(|(k, v)| {
+                        if FAN_PID_FIELDS.contains(&k.as_str()) {
+                            check_value(k, v).map(|p| format!("'{key}' entry {position} pid: {p}"))
+                        } else {
+                            Some(format!("'{k}' in '{key}' entry {position} pid is not a field the firmware reads"))
+                        }
+                    })),
                     None => problems.push(format!("'pid' in '{key}' entry {position} must be an object")),
+                }
+            } else if let Some(problem) = check_value(field, field_value) {
+                problems.push(format!("'{key}' entry {position}: {problem}"));
+            }
+        }
+        if key == "pools" {
+            match fields.get("id").and_then(Value::as_u64) {
+                None => problems.push(format!(
+                    "'pools' entry {position} needs a whole-number 'id'"
+                )),
+                Some(id) => {
+                    if !seen_pool_ids.insert(id) {
+                        problems.push(format!("'pools' contains duplicate id {id}"));
+                    }
                 }
             }
         }
-        if key == "pools" && fields.get("id").and_then(Value::as_u64).is_none() {
-            problems.push(format!("'pools' entry {position} needs a numeric 'id'"));
+        if key == "fans"
+            && let Some(mode) = fields.get("mode")
+        {
+            let valid_mode = mode.as_u64().is_some_and(|v| v <= 2)
+                || mode.is_boolean()
+                || mode.as_str().is_some_and(|m| {
+                    m.eq_ignore_ascii_case("manual")
+                        || m.eq_ignore_ascii_case("auto")
+                        || m.eq_ignore_ascii_case("pid")
+                });
+            if !valid_mode {
+                problems.push(format!(
+                    "'fans' entry {position}: 'mode' must be 0/1/2, true/false, or manual/auto/pid"
+                ));
+            } else {
+                let manual = mode.as_u64() == Some(0)
+                    || mode == &json!(false)
+                    || mode
+                        .as_str()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("manual"));
+                if manual && !fields.contains_key("manualSpeed") {
+                    problems.push(format!(
+                        "'fans' entry {position}: manual fan mode also needs 'manualSpeed'"
+                    ));
+                }
+            }
         }
     }
     (!problems.is_empty()).then(|| problems.join("; "))
 }
 
-fn check_value_type(key: &str, value: &Value) -> Option<String> {
+/// Why axectl will not send this value: a type the firmware does not read, or a value that
+/// could damage the board, switch off its thermal protection or leave it without a pool.
+fn check_value(key: &str, value: &Value) -> Option<String> {
     if STRING_KEYS.contains(&key) && !value.is_string() {
         return Some(format!("'{key}' must be a string"));
     }
-    if let Some((_, max)) = INTEGER_KEYS.iter().find(|(k, _)| *k == key) {
-        let ok = value.as_u64().is_some_and(|v| v <= *max);
+    if let Some((_, min, max)) = INTEGER_KEYS.iter().find(|(k, ..)| *k == key) {
+        let ok = value.as_u64().is_some_and(|v| (*min..=*max).contains(&v));
         if !ok {
-            return Some(format!("'{key}' must be a whole number from 0 to {max}"));
+            return Some(format!(
+                "'{key}' must be a whole number from {min} to {max}"
+            ));
         }
     }
-    if key == "frequency" && !value.as_f64().is_some_and(|f| f > 0.0) {
-        return Some("'frequency' must be a number of MHz above 0".to_string());
+    if key == "frequency" && !value.as_f64().is_some_and(|f| FREQUENCY_MHZ.contains(&f)) {
+        return Some(format!(
+            "'frequency' must be a number of MHz from {min} to {max}",
+            min = FREQUENCY_MHZ.start(),
+            max = FREQUENCY_MHZ.end()
+        ));
+    }
+    if key == "overheat_mode" && !(value.is_boolean() || value.as_u64().is_some_and(|v| v <= 1)) {
+        return Some("'overheat_mode' must be true/false, 0 or 1".to_string());
+    }
+    if matches!(key, "primaryPoolIndex" | "secondaryPoolIndex") && value.as_u64().is_none() {
+        return Some(format!("'{key}' must be a non-negative whole number"));
+    }
+    // A negative gain would slow the fan as the chip heats up, and values above 655.35
+    // overflow NerdQAxe++ v1.1's uint16_t (gain * 100) representation.
+    if matches!(key, "pidP" | "pidI" | "pidD" | "p" | "i" | "d")
+        && !value
+            .as_f64()
+            .is_some_and(|gain| gain.is_finite() && (0.0..=MAX_PID_GAIN).contains(&gain))
+    {
+        return Some(format!("'{key}' must be a number from 0 to {MAX_PID_GAIN}"));
+    }
+    if matches!(key, "stratumURL" | "fallbackStratumURL")
+        && !value.as_str().is_some_and(is_pool_url)
+    {
+        return Some(format!("'{key}' must name a pool host"));
+    }
+    if matches!(key, "stratumUser" | "fallbackStratumUser")
+        && !value.as_str().is_some_and(is_pool_user)
+    {
+        return Some(format!("'{key}' must be a pool user name"));
     }
     if key == "autofanspeed" && !(value.is_boolean() || value.as_u64().is_some_and(|v| v <= 2)) {
         return Some("'autofanspeed' must be true/false or 0, 1 or 2".to_string());
@@ -514,6 +694,17 @@ fn check_value_type(key: &str, value: &Value) -> Option<String> {
         return check_entries(key, value);
     }
     None
+}
+
+/// A host, with or without a scheme and port.
+fn is_pool_url(url: &str) -> bool {
+    let host = url.split_once("://").map_or(url, |(_, rest)| rest);
+    !host.is_empty() && !host.starts_with([':', '/']) && !url.contains(char::is_whitespace)
+}
+
+/// Not blank, and not the `.worker` that an empty address leaves.
+fn is_pool_user(user: &str) -> bool {
+    !user.is_empty() && !user.starts_with('.') && !user.contains(char::is_whitespace)
 }
 
 fn is_pool_key(key: &str) -> bool {
@@ -640,18 +831,19 @@ fn structured_match(sent: &Value, actual: &Value) -> bool {
 /// The value the device reports for a written key. On AxeOS v2.15+ pool fields are read from
 /// the `pools` entry they were written to, since some exist only there. NerdQAxe++ v1.1
 /// reports `poolMode` and `poolBalance` inside its `stratum` object.
-fn reported_value<'a>(key: &str, info: &'a Value) -> Option<&'a Value> {
+fn reported_value<'a>(key: &str, target_slot: Option<u64>, info: &'a Value) -> Option<&'a Value> {
     if let Some(pools) = info.get("pools").and_then(Value::as_array)
         && let Some((target, field)) = pool_target(key)
     {
-        let (index_key, default_index) = match target {
-            PoolTarget::Primary => ("primaryPoolIndex", 0),
-            PoolTarget::Fallback => ("secondaryPoolIndex", 1),
-        };
-        let index = info
-            .get(index_key)
-            .and_then(Value::as_u64)
-            .unwrap_or(default_index);
+        let index = target_slot.unwrap_or_else(|| {
+            let (index_key, default_index) = match target {
+                PoolTarget::Primary => ("primaryPoolIndex", 0),
+                PoolTarget::Fallback => ("secondaryPoolIndex", 1),
+            };
+            info.get(index_key)
+                .and_then(Value::as_u64)
+                .unwrap_or(default_index)
+        });
         return pools
             .iter()
             .find(|p| p.get("id").and_then(Value::as_u64) == Some(index))
@@ -664,7 +856,7 @@ fn reported_value<'a>(key: &str, info: &'a Value) -> Option<&'a Value> {
     })
 }
 
-fn check_field(key: &str, sent: &Value, info: &Value) -> FieldCheck {
+fn check_field(key: &str, sent: &Value, target_slot: Option<u64>, info: &Value) -> FieldCheck {
     let shown = redact(key, sent);
     let unchecked = |result: FieldResult, note: &str| FieldCheck {
         key: key.to_string(),
@@ -680,7 +872,7 @@ fn check_field(key: &str, sent: &Value, info: &Value) -> FieldCheck {
             "write-only; the device does not report it",
         );
     }
-    let Some(actual) = reported_value(key, info) else {
+    let Some(actual) = reported_value(key, target_slot, info) else {
         // AxeOS v2.11+ (the release that added these keys and manualFanSpeed) stores them
         // without reporting them (system_api_json.c).
         let axeos_with_keys =
@@ -800,8 +992,8 @@ impl FieldCheck {
 
 fn display_value(value: &Value) -> String {
     match value {
-        Value::String(s) => format!("'{s}'"),
-        other => other.to_string(),
+        Value::String(s) => format!("'{s}'", s = clean_text(s)),
+        other => clean_text(&other.to_string()),
     }
 }
 
@@ -978,6 +1170,83 @@ mod tests {
     }
 
     #[test]
+    fn test_refuses_values_that_could_damage_the_board() -> Result<()> {
+        for input in [
+            r#"{"coreVoltage": 65535}"#,
+            r#"{"coreVoltage": 1301}"#,
+            r#"{"coreVoltage": 0}"#,
+            r#"{"frequency": 100000}"#,
+            r#"{"frequency": 1000.5}"#,
+            r#"{"frequency": 1}"#,
+            r#"{"overheat_temp": 9999}"#,
+            r#"{"overheat_temp": 0}"#,
+            r#"{"overheat_temp": "off"}"#,
+            r#"{"overheat_mode": 5}"#,
+            r#"{"temptarget": 200}"#,
+            r#"{"pidTargetTemp": 86}"#,
+            r#"{"pidP": -1}"#,
+            r#"{"minFanSpeed": 101}"#,
+            // A stopped or stalled fan
+            r#"{"fanspeed": 0}"#,
+            r#"{"manualFanSpeed": 19}"#,
+            r#"{"minFanSpeed": 0}"#,
+            r#"{"fans": [{"manualSpeed": 0}]}"#,
+            // Manual control at whatever speed the device has stored, which can be 0
+            r#"{"autofanspeed": 0}"#,
+            r#"{"autofanspeed": false, "frequency": 525}"#,
+            r#"{"fans": []}"#,
+            r#"{"fans": [{"overheatTemp": 9999, "manualSpeed": 0}]}"#,
+            r#"{"fans": [{"overheatTemp": 70}, {"manualSpeed": 101}]}"#,
+            r#"{"fans": [{"pid": {"targetTemp": 120}}]}"#,
+            r#"{"fans": [{"pid": {"p": -0.5}}]}"#,
+        ] {
+            assert!(SettingsUpdate::from_json_str(input).is_err(), "{input}");
+        }
+        for input in [
+            r#"{"coreVoltage": 900, "frequency": 50}"#,
+            r#"{"coreVoltage": 1300, "frequency": 1000}"#,
+            r#"{"overheat_temp": 85, "pidTargetTemp": 55, "pidP": 6, "pidI": 0.1}"#,
+            r#"{"overheat_mode": 0, "temptarget": 60, "minFanSpeed": 25}"#,
+            r#"{"fans": [{"overheatTemp": 70, "manualSpeed": 80,
+                "pid": {"targetTemp": 55, "p": 6, "i": 0.1, "d": 10}}]}"#,
+        ] {
+            SettingsUpdate::from_json_str(input).with_context(|| input.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_refuses_settings_that_leave_no_working_pool() -> Result<()> {
+        for input in [
+            r#"{"stratumURL": ""}"#,
+            r#"{"stratumURL": "stratum+tcp://"}"#,
+            r#"{"stratumURL": ":3333"}"#,
+            r#"{"stratumURL": "pool example.com"}"#,
+            r#"{"stratumPort": 0}"#,
+            r#"{"stratumUser": ""}"#,
+            r#"{"stratumUser": " "}"#,
+            r#"{"stratumUser": ".miner"}"#,
+            r#"{"pools": []}"#,
+            r#"{"pools": [{"id": 0, "stratumURL": ""}]}"#,
+            r#"{"pools": [{"id": 0, "stratumPort": 0}]}"#,
+            r#"{"pools": [{"id": 0, "stratumUser": ""}]}"#,
+            r#"{"fallbackStratumPort": 0}"#,
+            r#"{"fallbackStratumURL": "", "stratumUser": ""}"#,
+        ] {
+            assert!(SettingsUpdate::from_json_str(input).is_err(), "{input}");
+        }
+        // Turning the fallback pool off is a complete change, not a broken pool.
+        for input in [
+            r#"{"fallbackStratumURL": ""}"#,
+            r#"{"fallbackStratumURL": "", "fallbackStratumPort": 0, "fallbackStratumUser": ""}"#,
+            r#"{"stratumURL": "stratum+tcp://pool.example.com:3333", "stratumPort": 3333}"#,
+        ] {
+            SettingsUpdate::from_json_str(input).with_context(|| input.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_accepts_firmware_keys() -> Result<()> {
         let update = SettingsUpdate::from_json_str(
             r#"{"stratumURL": "pool.example.com", "stratumPort": 3333, "stratumUser": "bc1q.w",
@@ -997,7 +1266,7 @@ mod tests {
             r#"{"stratumUser": "bc1qnew.nerdqaxe12", "stratumPort": 3333, "frequency": 525,
                 "coreVoltage": 1150, "manualFanSpeed": 70}"#,
         )?;
-        let body = update.patch_body(&nerdqaxe_info());
+        let body = update.patch_body(&nerdqaxe_info())?;
         assert_eq!(
             body,
             json!({
@@ -1014,11 +1283,14 @@ mod tests {
     #[test]
     fn test_fan_key_follows_the_device() -> Result<()> {
         let update = SettingsUpdate::fan_speed(55)?;
-        let nerdqaxe_body = update.patch_body(&nerdqaxe_info());
+        let nerdqaxe_body = update.patch_body(&nerdqaxe_info())?;
         assert_eq!(nerdqaxe_body, json!({"autofanspeed": 0, "fanspeed": 55}));
-        let axeos_body = update.patch_body(&axeos_pools_info());
+        let axeos_body = update.patch_body(&axeos_pools_info())?;
         assert_eq!(axeos_body, json!({"autofanspeed": 0, "manualFanSpeed": 55}));
-        assert!(SettingsUpdate::fan_speed(101).is_err());
+        for percent in [0, 19, 101] {
+            assert!(SettingsUpdate::fan_speed(percent).is_err(), "{percent}");
+        }
+        SettingsUpdate::fan_speed(20)?;
         Ok(())
     }
 
@@ -1027,7 +1299,7 @@ mod tests {
         let update = SettingsUpdate::from_json_str(
             r#"{"stratumUser": "bc1qnew.gamma", "fallbackStratumPort": 5555, "hostname": "g2"}"#,
         )?;
-        let body = update.patch_body(&axeos_pools_info());
+        let body = update.patch_body(&axeos_pools_info())?;
         assert_eq!(
             body,
             json!({
@@ -1135,7 +1407,7 @@ mod tests {
         let mut info = axeos_pools_info();
         info["pools"][1]["id"] = json!(3);
         let update = SettingsUpdate::from_json_str(r#"{"fallbackStratumUser": "bc1qnew.gamma"}"#)?;
-        let body = update.patch_body(&info);
+        let body = update.patch_body(&info)?;
         assert_eq!(
             body,
             json!({"pools": [{"id": 1, "stratumUser": "bc1qnew.gamma", "stratumPassword": "*****"}]})
@@ -1176,11 +1448,91 @@ mod tests {
 
     #[test]
     fn test_structured_type_mismatch_is_not_applied() -> Result<()> {
-        // NerdQAxe++ v1.1 ignores an object where it expects a number.
-        let update = SettingsUpdate::from_json_str(r#"{"fans": [{"mode": {}}]}"#)?;
+        // A string mode never matches a numeric mode reported by NerdQAxe++ v1.1.
+        let update = SettingsUpdate::from_json_str(r#"{"fans": [{"mode": "pid"}]}"#)?;
         let mut info = nerdqaxe_info();
         info["fans"] = json!([{"mode": 2, "manualSpeed": 60}]);
         assert_eq!(update.check(&info)[0].result, FieldResult::NotApplied);
+        Ok(())
+    }
+
+    #[test]
+    fn test_per_fan_manual_mode_requires_manual_speed_and_bounds_pid() -> Result<()> {
+        for bad in [
+            r#"{"fans": [{"mode": 0}]}"#,
+            r#"{"fans": [{"mode": 0.0}]}"#,
+            r#"{"fans": [{"mode": 0.0, "manualSpeed": 50}]}"#,
+            r#"{"fans": [{"mode": {}}]}"#,
+            r#"{"primaryPoolIndex": 1.0, "stratumUser": "bc1qnew.gamma"}"#,
+            r#"{"secondaryPoolIndex": -1, "fallbackStratumUser": "bc1qnew.gamma"}"#,
+            r#"{"pools": [{"id": 1, "stratumUser": "a"}, {"id": 1, "stratumPort": 3333}]}"#,
+            r#"{"fans": [{"mode": false}]}"#,
+            r#"{"fans": [{"mode": "manual"}]}"#,
+            r#"{"fans": [{"mode": "MANUAL"}]}"#,
+            r#"{"fans": [{"mode": 0, "manualSpeed": 10}]}"#,
+            r#"{"fans": [{"pid": {"p": 655.36}}]}"#,
+            r#"{"pidP": 655.36}"#,
+            r#"{"pidI": 1000}"#,
+        ] {
+            assert!(SettingsUpdate::from_json_str(bad).is_err(), "{bad}");
+        }
+        for ok in [
+            r#"{"fans": [{"mode": 0, "manualSpeed": 20}]}"#,
+            r#"{"fans": [{"mode": "manual", "manualSpeed": 60}]}"#,
+            r#"{"fans": [{"mode": 2, "pid": {"p": 655.35, "i": 0.1, "d": 10}}]}"#,
+            r#"{"pidP": 655.35, "pidI": 0, "pidD": 10}"#,
+        ] {
+            assert!(SettingsUpdate::from_json_str(ok).is_ok(), "{ok}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_explicit_pools_update_merges_and_preserves_password() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(
+            r#"{"pools": [{"id": 1, "stratumUser": "bc1qnew.gamma"}]}"#,
+        )?;
+        let body = update.patch_body(&axeos_pools_info())?;
+        let entry = &body["pools"][0];
+        assert_eq!(entry["id"], json!(1));
+        assert_eq!(entry["stratumUser"], json!("bc1qnew.gamma"));
+        assert_eq!(entry["stratumPassword"], json!("*****"));
+        assert_eq!(
+            entry["stratumURL"],
+            axeos_pools_info()["pools"][1]["stratumURL"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_pool_index_and_flat_user_write_to_requested_slot() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(
+            r#"{"primaryPoolIndex": 1, "stratumUser": "bc1qnew.gamma"}"#,
+        )?;
+        let info = axeos_pools_info();
+        let body = update.patch_body(&info)?;
+        assert_eq!(body["primaryPoolIndex"], json!(1));
+        assert_eq!(body["pools"][0]["id"], json!(1));
+        assert_eq!(body["pools"][0]["stratumUser"], json!("bc1qnew.gamma"));
+        assert_eq!(body["pools"][0]["stratumPassword"], json!("*****"));
+
+        let mut after = info.clone();
+        after["primaryPoolIndex"] = json!(1);
+        after["pools"][1]["stratumUser"] = json!("bc1qnew.gamma");
+        assert!(
+            update
+                .check_against(&info, &after)
+                .iter()
+                .all(|c| c.result == FieldResult::Applied)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_fallback_url_is_refused_on_axeos_pools_dialect() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(r#"{"fallbackStratumURL": ""}"#)?;
+        assert!(update.patch_body(&nerdqaxe_info()).is_ok());
+        assert!(update.patch_body(&axeos_pools_info()).is_err());
         Ok(())
     }
 

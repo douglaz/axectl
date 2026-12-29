@@ -6,8 +6,16 @@ REPO="douglaz/axectl"
 BINARY_NAME="axectl"
 DEFAULT_INSTALL_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/${BINARY_NAME}/bin"
 INSTALL_DIR="${AXECTL_INSTALL_DIR:-${DEFAULT_INSTALL_DIR}}"
-INSTALLED_VERSION_FILE="${INSTALL_DIR}/.${BINARY_NAME}.version"
-LAST_CHECK_FILE="${INSTALL_DIR}/.${BINARY_NAME}.last_check"
+INSTALLED_BINARY="${INSTALL_DIR}/${BINARY_NAME}"
+# Each build is in a folder named after the SHA-256 of its release archive, and the
+# installed binary is a symlink into it. One rename changes both, so they always match.
+# The release tag cannot tell builds apart: latest-master keeps its name when it is rebuilt.
+RELEASES_DIR="${INSTALL_DIR}/.${BINARY_NAME}.releases"
+LOCK_FILE="${INSTALL_DIR}/.${BINARY_NAME}.lock"
+# Exit status of update_binary when another process is updating
+LOCKED=75
+# Time of the next update check, in seconds since the epoch
+NEXT_CHECK_FILE="${INSTALL_DIR}/.${BINARY_NAME}.next_check"
 # Determine script directory (only available when run as a file, not via stdin)
 if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,6 +24,25 @@ else
     SCRIPT_DIR=""
     SCRIPT_PATH=""
 fi
+
+fail() {
+    echo "Error: $1" >&2
+    exit 1
+}
+
+# fetch MAX_SECONDS CURL_ARGS...
+# -f: the body of an HTTP error page must never pass for a download
+fetch() {
+    curl -fsSL --connect-timeout 10 --max-time "$@"
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum < "$1"
+    else
+        shasum -a 256 < "$1"
+    fi | cut -d ' ' -f 1
+}
 
 # Platform detection
 detect_platform() {
@@ -47,43 +74,11 @@ detect_platform() {
     esac
 }
 
-# Get latest release version from GitHub
+# Follow the rolling latest-master release by default, or an explicit tag via AXECTL_VERSION.
+# Avoiding the /releases list keeps selection deterministic when stable tags also exist and
+# avoids GitHub API rate limits.
 get_latest_version() {
-    # Get the latest release (including pre-releases since they pass CI)
-    local releases=$(curl -s "https://api.github.com/repos/$REPO/releases" 2>/dev/null)
-    
-    # Check if jq is available for proper JSON parsing
-    if command -v jq >/dev/null 2>&1; then
-        # Check if the response is an array (successful) or an object (error/rate limit)
-        local is_array=$(echo "$releases" | jq -r 'if type == "array" then "yes" else "no" end' 2>/dev/null)
-        if [[ "$is_array" == "yes" ]]; then
-            local latest_version=$(echo "$releases" | jq -r '.[0].tag_name // empty' 2>/dev/null)
-            if [[ -n "$latest_version" ]]; then
-                echo "$latest_version"
-                return
-            fi
-        fi
-    else
-        # Fallback to grep-based parsing (less reliable but works without jq)
-        # Get the first tag_name from the JSON response
-        local tag_name=$(echo "$releases" | grep -m1 '"tag_name":' | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')
-        if [[ -n "$tag_name" ]]; then
-            echo "$tag_name"
-            return
-        fi
-    fi
-    
-    # Fall back to latest-master if API call fails or no releases found
-    echo "latest-master"
-}
-
-# Get currently installed version
-get_installed_version() {
-    if [[ -f "$INSTALLED_VERSION_FILE" ]]; then
-        cat "$INSTALLED_VERSION_FILE"
-    else
-        echo "none"
-    fi
+    echo "${AXECTL_VERSION:-latest-master}"
 }
 
 would_overwrite_wrapper() {
@@ -96,97 +91,150 @@ would_overwrite_wrapper() {
     [[ "$target_path" -ef "$SCRIPT_PATH" ]]
 }
 
-# Download and install binary
-install_binary() {
-    local version="$1"
-    local platform="$2"
-    
-    echo "Downloading ${BINARY_NAME} ${version} for ${platform}..." >&2
-    
-    # Create install directory if it doesn't exist
-    mkdir -p "$INSTALL_DIR"
-    
-    # Determine file extension based on platform
-    local ext="tar.gz"
-    if [[ "$platform" == windows-* ]]; then
-        ext="zip"
-    fi
-    
-    # Construct download URL
-    local url="https://github.com/${REPO}/releases/download/${version}/${BINARY_NAME}-${platform}.${ext}"
-    
-    # Download to temporary file
-    local temp_file=$(mktemp)
-    if ! curl -sL -o "$temp_file" "$url"; then
-        rm -f "$temp_file"
-        echo "Failed to download ${BINARY_NAME}" >&2
-        exit 1
-    fi
-    
-    # Extract the archive
-    local temp_dir=$(mktemp -d)
-    if [[ "$ext" == "zip" ]]; then
-        unzip -q "$temp_file" -d "$temp_dir"
-    else
-        tar -xzf "$temp_file" -C "$temp_dir"
-    fi
-    rm -f "$temp_file"
-    
-    # Find and move the binary
-    # The archive contains just the platform directory (e.g., linux-x86_64/)
-    local binary_path="${temp_dir}/${platform}/${BINARY_NAME}"
-    if [[ "$platform" == windows-* ]]; then
-        binary_path="${temp_dir}/${platform}/${BINARY_NAME}.exe"
-    fi
-    
-    if [[ ! -f "$binary_path" ]]; then
-        echo "Error: Binary not found in archive" >&2
-        rm -rf "$temp_dir"
-        exit 1
-    fi
-
-    local target_path="${INSTALL_DIR}/${BINARY_NAME}"
-    if would_overwrite_wrapper "$target_path"; then
-        echo "Error: Refusing to install ${BINARY_NAME} over the wrapper script." >&2
-        echo "Set AXECTL_INSTALL_DIR to a different directory." >&2
-        rm -rf "$temp_dir"
-        exit 1
-    fi
-    
-    # Make executable and move to install directory
-    chmod +x "$binary_path"
-    mv "$binary_path" "$target_path"
-    rm -rf "$temp_dir"
-    
-    # Record installed version
-    echo "$version" > "$INSTALLED_VERSION_FILE"
-    
-    echo "${BINARY_NAME} ${version} installed successfully" >&2
+# Print the digest that checksums file $1 gives for release file $2. A line of
+# sha256sum is the digest, a space, a space or "*", and the exact file name.
+published_digest() {
+    local line
+    while IFS= read -r line; do
+        if [[ "${line:64}" == "  $2" || "${line:64}" == " *$2" ]]; then
+            echo "${line:0:64}"
+            return
+        fi
+    done < "$1"
 }
 
-# Check for updates periodically (once per day)
-should_check_update() {
-    # Always check if binary doesn't exist
-    if [[ ! -f "${INSTALL_DIR}/${BINARY_NAME}" ]]; then
-        return 0
-    fi
-    
-    # Check if we've checked recently
-    if [[ -f "$LAST_CHECK_FILE" ]]; then
-        local last_check=$(stat -c %Y "$LAST_CHECK_FILE" 2>/dev/null || stat -f %m "$LAST_CHECK_FILE" 2>/dev/null || echo 0)
-        local current_time=$(date +%s)
-        local day_in_seconds=86400
-        
-        if (( current_time - last_check < day_in_seconds )); then
-            return 1
+# Whether $1 exists and has not changed for more than 10 minutes
+too_old() { [[ -n "$(find "$1" -prune -mmin +10 2>/dev/null)" ]]; }
+
+# Whether lock directory $1 was left behind by a dead or timed-out update.
+# Never reclaim a lock whose recorded owner PID is still alive on this host, even if older
+# than the age threshold.
+lock_stale() {
+    local dir="$1" pid
+    if [[ -f "$dir/pid" ]]; then
+        pid=$(cat "$dir/pid" 2>/dev/null) || return 1
+        if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            kill -0 "$pid" 2>/dev/null && return 1
+            return 0
         fi
     fi
-    
-    # Mark that we're checking now
-    touch "$LAST_CHECK_FILE"
-    return 0
+    too_old "$dir"
 }
 
+# Take the update lock without waiting. Always uses one atomic lock directory protocol per
+# install directory so processes with different PATHs contend on the same lock. A lock folder
+# whose owner died or that is older than the fetch limits (10 minutes) is reclaimed safely one
+# process at a time.
+try_lock() {
+    local dir="${LOCK_FILE}.d" my_pid="$1"
+    ! too_old "${dir}.reclaim" || rmdir "${dir}.reclaim" 2>/dev/null || true
+    # One process at a time removes a stale lock, and checks again inside the guard:
+    # another one may have replaced the old lock with its own since the first look
+    if lock_stale "$dir" && mkdir "${dir}.reclaim" 2>/dev/null; then
+        ! lock_stale "$dir" || { mv "$dir" "${dir}.old.${my_pid}" && rm -rf "${dir}.old.${my_pid}"; } 2>/dev/null || true
+        rmdir "${dir}.reclaim" 2>/dev/null || true
+    fi
+    if mkdir "$dir" 2>/dev/null; then
+        printf '%s
+' "$my_pid" > "${dir}/pid" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+# Install the latest release, unless the installed binary came from the same archive.
+# This runs in a subshell: a failure at any step leaves the installed binary as it was.
+update_binary() (
+    platform="$1"
+    ext="tar.gz"
+    exe=""
+    if [[ "$platform" == windows-* ]]; then
+        ext="zip"
+        exe=".exe"
+    fi
+    asset="${BINARY_NAME}-${platform}.${ext}"
+
+    mkdir -p "$RELEASES_DIR" || fail "Cannot create ${RELEASES_DIR}"
+    my_pid=$(sh -c 'echo $PPID')
+    have_lock=0
+    work_dir=""
+    trap 'rm -rf ${work_dir:+"$work_dir"}; if (( have_lock )) && [[ "$(cat "${LOCK_FILE}.d/pid" 2>/dev/null)" == "$my_pid" ]]; then rm -rf "${LOCK_FILE}.d" 2>/dev/null || true; fi' EXIT
+    tries=0
+    until try_lock "$my_pid"; do
+        # Only a first install has to wait for the other process
+        if [[ -f "$INSTALLED_BINARY" ]]; then
+            exit "$LOCKED"
+        fi
+        (( ++tries < 120 )) || fail "Another process is still installing ${BINARY_NAME}"
+        sleep 1
+    done
+    have_lock=1
+    # Inside the install directory, so that every mv is an atomic rename
+    work_dir=$(mktemp -d "${INSTALL_DIR}/.update.XXXXXX") || fail "Cannot write to ${INSTALL_DIR}"
+
+    version=$(get_latest_version)
+    base_url="https://github.com/${REPO}/releases/download/${version}"
+    fetch 15 -o "${work_dir}/checksums.txt" "${base_url}/checksums.txt" \
+        || fail "Failed to download the checksums of ${BINARY_NAME} ${version}"
+    expected=$(published_digest "${work_dir}/checksums.txt" "$asset")
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] \
+        || fail "${BINARY_NAME} ${version} has no SHA-256 checksum for ${asset}"
+
+    release_dir="${RELEASES_DIR}/${expected}"
+    release_binary="${release_dir}/${BINARY_NAME}"
+    # cmp: Git Bash on Windows makes a copy instead of a symlink
+    if [[ "$INSTALLED_BINARY" -ef "$release_binary" ]] \
+        || cmp -s "$INSTALLED_BINARY" "$release_binary" 2>/dev/null; then
+        exit 0
+    fi
+
+    if [[ ! -f "$release_binary" ]]; then
+        echo "Downloading ${BINARY_NAME} ${version} for ${platform}..." >&2
+        fetch 60 -o "${work_dir}/${asset}" "${base_url}/${asset}" || fail "Failed to download ${asset}"
+        actual=$(sha256_of "${work_dir}/${asset}") || fail "Cannot compute the SHA-256 checksum of ${asset}"
+        [[ "$actual" == "$expected" ]] \
+            || fail "Checksum mismatch for ${asset}: expected ${expected}, got ${actual}. It was not installed."
+
+        if [[ "$ext" == "zip" ]]; then
+            unzip -q "${work_dir}/${asset}" -d "$work_dir" || fail "Cannot extract ${asset}"
+        else
+            tar -xzf "${work_dir}/${asset}" -C "$work_dir" || fail "Cannot extract ${asset}"
+        fi
+
+        # The archive holds one platform directory (e.g. linux-x86_64/)
+        new_binary="${work_dir}/${platform}/${BINARY_NAME}${exe}"
+        [[ -f "$new_binary" ]] || fail "Binary not found in ${asset}"
+        chmod +x "$new_binary" || fail "Cannot make ${BINARY_NAME} executable"
+        mkdir "${work_dir}/release" && mv "$new_binary" "${work_dir}/release/${BINARY_NAME}" \
+            && rm -rf "${release_dir:?}" && mv "${work_dir}/release" "$release_dir" \
+            || fail "Cannot install to ${release_dir}"
+    fi
+
+    # The only step that changes what is installed
+    (cd "$INSTALL_DIR" && ln -s "${release_binary#"${INSTALL_DIR}/"}" "${work_dir##*/}.link") \
+        && mv -f "${work_dir}.link" "$INSTALLED_BINARY" \
+        || { rm -f "${work_dir}.link"; fail "Cannot install to ${INSTALLED_BINARY}"; }
+
+    for old in "$RELEASES_DIR"/*; do
+        [[ "$old" == "$release_dir" ]] || rm -rf "${old:?}" || true
+    done
+    echo "${BINARY_NAME} ${version} installed successfully" >&2
+)
+
+update_check_due() {
+    [[ -f "$INSTALLED_BINARY" ]] || return 0
+
+    local now next
+    now=$(date +%s)
+    next=$(cat "$NEXT_CHECK_FILE" 2>/dev/null) || return 0
+    [[ "$next" =~ ^[1-9][0-9]*$ ]] || return 0
+    # More than a day ahead means that the clock was wrong when it was written
+    (( now >= next || next > now + 86400 ))
+}
+
+schedule_next_check() {
+    { echo "$(( $(date +%s) + $1 ))" > "$NEXT_CHECK_FILE"; } 2>/dev/null || true
+}
 
 # Main logic
 main() {
@@ -204,43 +252,32 @@ main() {
         fi
     fi
     
-    local platform=$(detect_platform)
-    
-    # Check if we should look for updates
-    if should_check_update; then
-        local latest_version=$(get_latest_version)
-        
-        if [[ -n "$latest_version" ]]; then
-            local installed_version=$(get_installed_version)
-            
-            if [[ "$latest_version" != "$installed_version" ]]; then
-                echo "New version available: ${latest_version} (installed: ${installed_version})" >&2
-                install_binary "$latest_version" "$platform"
-            fi
+    if would_overwrite_wrapper "$INSTALLED_BINARY"; then
+        fail "Refusing to install ${BINARY_NAME} over the wrapper script. Set AXECTL_INSTALL_DIR to a different directory."
+    fi
+
+    local platform
+    platform=$(detect_platform)
+
+    if update_check_due; then
+        local update_status=0
+        update_binary "$platform" || update_status=$?
+        if (( update_status == 0 )); then
+            schedule_next_check 86400
+        elif (( update_status == LOCKED )); then
+            echo "Another process is updating ${BINARY_NAME}. Running the installed version." >&2
+        elif [[ -f "$INSTALLED_BINARY" ]]; then
+            # Miners must stay controllable without internet access
+            schedule_next_check 3600
+            echo "Warning: update failed. Running the installed ${BINARY_NAME}; the next try is in an hour." >&2
         fi
     fi
-    
-    # Check if binary exists in install dir
-    if [[ -f "${INSTALL_DIR}/${BINARY_NAME}" ]]; then
-        exec "${INSTALL_DIR}/${BINARY_NAME}" "$@"
+
+    if [[ -f "$INSTALLED_BINARY" ]]; then
+        exec "$INSTALLED_BINARY" "$@"
     fi
-    
-    # No installed binary - try to download latest release
-    local latest_version=$(get_latest_version)
-    if [[ -n "$latest_version" ]]; then
-        echo "Installing axectl ${latest_version}..." >&2
-        install_binary "$latest_version" "$platform"
-        
-        # After successful install, run the binary
-        if [[ -f "${INSTALL_DIR}/${BINARY_NAME}" ]]; then
-            exec "${INSTALL_DIR}/${BINARY_NAME}" "$@"
-        fi
-    fi
-    
-    # No releases available
-    echo "Error: No axectl releases available for download." >&2
-    echo "Please check https://github.com/${REPO}/releases" >&2
-    exit 1
+
+    fail "${BINARY_NAME} is not installed. See https://github.com/${REPO}/releases"
 }
 
 # Run main function

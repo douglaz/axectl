@@ -23,9 +23,9 @@ pub async fn perform_discovery(
     cache_dir: Option<&std::path::Path>,
     color: bool,
 ) -> Result<Vec<crate::api::DeviceInfo>> {
-    use crate::cache::get_cache_dir;
+    use crate::cache::{DeviceCache, get_cache_dir};
     use crate::discovery::{mdns, network as net_utils, scanner};
-    use crate::output::print_info;
+    use crate::output::{print_info, print_warning};
 
     let discovery_timeout = Duration::from_secs(timeout);
     let mut all_devices = Vec::new();
@@ -34,8 +34,8 @@ pub async fn perform_discovery(
     let cache_path = get_cache_dir(cache_dir)?;
     let cache_path_ref = cache_path.as_ref();
 
-    // Load cache
-    let mut cache = match crate::cache::DeviceCache::load(cache_path_ref) {
+    // Addresses to probe again
+    let known_ips = match DeviceCache::load(cache_path_ref) {
         Ok(cache) => {
             if !cache.is_empty() {
                 print_info(
@@ -47,12 +47,21 @@ pub async fn perform_discovery(
                     color,
                 );
             }
-            Some(cache)
+            cache
+                .get_known_ips()
+                .into_iter()
+                .filter(|ip| {
+                    let ok = net_utils::is_local_address(ip);
+                    if !ok {
+                        tracing::warn!("Skipping non-local cached address during discovery: {ip}");
+                    }
+                    ok
+                })
+                .collect()
         }
         Err(e) => {
-            // It's normal for cache not to exist on first run
-            tracing::debug!("Cache not loaded: {}", e);
-            Some(crate::cache::DeviceCache::new())
+            print_warning(&format!("Cached devices are not probed: {e:#}"), color);
+            Vec::new()
         }
     };
 
@@ -63,6 +72,8 @@ pub async fn perform_discovery(
         print_info("Auto-detecting local network...", color);
         net_utils::auto_detect_network()?
     };
+
+    net_utils::ensure_scannable(&target_network)?;
 
     let network_info = net_utils::get_network_info(&target_network);
     print_info(
@@ -91,37 +102,34 @@ pub async fn perform_discovery(
     }
 
     // Quick probe cached devices if available
-    if let Some(ref cache) = cache {
-        let known_ips = cache.get_known_ips();
-        if !known_ips.is_empty() {
-            print_info(
-                &format!("Quick probe of {} cached devices...", known_ips.len()),
-                color,
-            );
+    if !known_ips.is_empty() {
+        print_info(
+            &format!("Quick probe of {} cached devices...", known_ips.len()),
+            color,
+        );
 
-            // Probe known IPs with shorter timeout for speed
-            for ip in &known_ips {
-                if let Ok(Some(device)) =
-                    scanner::probe_single_device(ip, Duration::from_millis(500)).await
-                    && !all_devices
-                        .iter()
-                        .any(|d| d.ip_address == device.ip_address)
-                {
-                    all_devices.push(device);
-                }
+        // Probe known IPs with shorter timeout for speed
+        for ip in &known_ips {
+            if let Ok(Some(device)) =
+                scanner::probe_single_device(ip, Duration::from_millis(500)).await
+                && !all_devices
+                    .iter()
+                    .any(|d| d.ip_address == device.ip_address)
+            {
+                all_devices.push(device);
             }
-
-            print_info(
-                &format!(
-                    "Found {} devices from cache probe",
-                    all_devices
-                        .iter()
-                        .filter(|d| known_ips.contains(&d.ip_address))
-                        .count()
-                ),
-                color,
-            );
         }
+
+        print_info(
+            &format!(
+                "Found {} devices from cache probe",
+                all_devices
+                    .iter()
+                    .filter(|d| known_ips.contains(&d.ip_address))
+                    .count()
+            ),
+            color,
+        );
     }
 
     // Run IP scan
@@ -160,22 +168,25 @@ pub async fn perform_discovery(
         }
     }
 
-    // Note: Devices will be saved to cache below, no need for separate storage
-
-    // Update cache with discovered devices
-    if let Some(ref mut cache) = cache.as_mut() {
+    // Merge the discovered devices into the file as it is now, which another process may have
+    // changed since it was loaded above.
+    let saved = DeviceCache::update(cache_path_ref, |cache| {
         for device in &all_devices {
             cache.update_device(device.clone());
         }
-
         // Prune old devices (older than 7 days)
         cache.prune_old(chrono::Duration::days(7));
-
-        if let Err(e) = cache.save(cache_path_ref) {
-            tracing::warn!("Failed to save cache: {}", e);
-        } else if !all_devices.is_empty() {
-            tracing::debug!("Updated cache with {} devices", all_devices.len());
+    });
+    match saved {
+        Ok(cache) => {
+            // Report devices as cached: one whose info could not be read keeps its known type.
+            for device in &mut all_devices {
+                if let Some(cached) = cache.get_device(&device.ip_address) {
+                    *device = cached.device.clone();
+                }
+            }
         }
+        Err(e) => print_warning(&format!("Discovered devices were not saved: {e:#}"), color),
     }
 
     Ok(all_devices)
@@ -251,4 +262,22 @@ pub async fn discover(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_discovery_leaves_an_unusable_cache_file_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("devices.json");
+        for content in ["{", r#"{"version": 3, "devices": {}}"#] {
+            std::fs::write(&file, content)?;
+            let network = Some("127.0.0.1/32".to_string());
+            perform_discovery(network, 1, false, Some(dir.path()), false).await?;
+            assert_eq!(std::fs::read_to_string(&file)?, content);
+        }
+        Ok(())
+    }
 }

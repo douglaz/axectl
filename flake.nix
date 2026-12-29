@@ -19,9 +19,13 @@
           extensions = [ "rust-src" ];
           targets = [ "x86_64-unknown-linux-musl" ];
         };
+        rustPlatform = pkgs.makeRustPlatform {
+          cargo = rustToolchain;
+          rustc = rustToolchain;
+        };
       in
       {
-        packages.default = pkgs.rustPlatform.buildRustPackage {
+        packages.default = rustPlatform.buildRustPackage {
           pname = "axectl";
           version = "0.1.0";
           src = ./.;

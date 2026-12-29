@@ -1,4 +1,5 @@
-use crate::cache::get_cache_dir;
+use crate::api::Device;
+use crate::cache::{get_cache_dir, same_serial};
 use crate::cli::commands::{DeviceFilterArg, OutputFormat};
 use alphanumeric_sort::compare_str;
 use anyhow::{Context, Result};
@@ -81,7 +82,7 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
         ColoredTemperature, format_hashrate, format_power, format_table, format_uptime, print_info,
         print_json, print_success, print_warning,
     };
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     // Set up alternate screen for watch mode to prevent flicker.
     // The alternate screen is a separate buffer that doesn't affect the main terminal scrollback.
@@ -137,6 +138,11 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
     // Get cache directory, using default if not provided
     let cache_path = get_cache_dir(args.cache_dir)?;
     let cache_path = cache_path.as_ref();
+    let mut cache = DeviceCache::new();
+
+    // Devices to poll, by address. The watch keeps a device it selected once, so its alerts do not
+    // depend on the cache file any more.
+    let mut watched: BTreeMap<String, Device> = BTreeMap::new();
 
     loop {
         // Perform discovery if requested
@@ -166,21 +172,39 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
         }
 
         // Load from cache
-        let mut cache = DeviceCache::load(cache_path)?;
-
-        // Apply type filtering if specified
-        let devices = if let Some(ref device_filter_arg) = args.device_type {
-            let filter = device_filter_arg.0;
-            if args.all {
-                cache.get_devices_by_filter(filter)
-            } else {
-                cache.get_online_devices_by_filter(filter)
+        let (selected, problem) = match DeviceCache::load(cache_path) {
+            Ok(loaded) => {
+                cache = loaded;
+                // Apply type filtering if specified
+                let selected = match (&args.device_type, args.all) {
+                    (Some(filter), true) => cache.get_devices_by_filter(filter.0),
+                    (Some(filter), false) => cache.get_online_devices_by_filter(filter.0),
+                    (None, true) => cache.get_all_devices(),
+                    (None, false) => cache.get_devices_by_status(DeviceStatus::Online),
+                };
+                (selected, "The cache lists no matching device".to_string())
             }
-        } else if args.all {
-            cache.get_all_devices()
-        } else {
-            cache.get_devices_by_status(DeviceStatus::Online)
+            Err(e) if args.watch => (Vec::new(), format!("{e:#}")),
+            Err(e) => return Err(e),
         };
+
+        // Tell the user when a round of the watch has no usable device list.
+        let notice = (args.watch && selected.is_empty()).then(|| {
+            format!(
+                "{problem}. Still watching {count} device(s) selected before",
+                count = watched.len()
+            )
+        });
+
+        // A miner that is now listed at a new address is not at the old one any more.
+        watched.retain(|ip, known| {
+            selected.iter().any(|d| d.ip_address == *ip)
+                || !selected.iter().any(|d| same_serial(d, known))
+        });
+        for device in selected {
+            watched.insert(device.ip_address.clone(), device);
+        }
+        let devices: Vec<Device> = watched.values().cloned().collect();
 
         let cache_age_minutes = cache.age_seconds() / 60;
         if !devices.is_empty() && args.format == OutputFormat::Text && !args.watch {
@@ -196,15 +220,21 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
         if devices.is_empty() {
             match args.format {
                 OutputFormat::Json => {
-                    let output = serde_json::json!({
+                    let mut output = serde_json::json!({
                         "devices": [],
                         "total": 0,
                         "filter": if args.all { "all" } else { "online_only" },
                         "timestamp": chrono::Utc::now()
                     });
+                    if let Some(notice) = &notice {
+                        output["warning"] = serde_json::json!(notice);
+                    }
                     print_json(&output, true)?;
                 }
                 OutputFormat::Text => {
+                    if let Some(notice) = &notice {
+                        print_warning(notice, args.color);
+                    }
                     if args.all {
                         print_info("No devices found", args.color);
                     } else {
@@ -220,7 +250,11 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
                     );
                 }
             }
-            return Ok(());
+            if !args.watch {
+                return Ok(());
+            }
+            sleep(Duration::from_secs(args.interval)).await;
+            continue;
         }
 
         // Note: devices are already in cache, no need to store separately
@@ -241,7 +275,7 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
                     let prev_hashrates = previous_hashrates.clone();
 
                     async move {
-                        if device_clone.status != DeviceStatus::Online {
+                        if !watch && device_clone.status != DeviceStatus::Online {
                             return (device_clone, None, Vec::new());
                         }
 
@@ -330,17 +364,14 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
 
             // Process results
             for (device, stats_opt, device_alerts) in results {
-                if let Some(stats) = &stats_opt {
-                    // Update stats in cache
-                    cache.update_device_stats(&device.ip_address, stats.clone());
+                cache.record_poll(&device.ip_address, stats_opt.as_ref());
 
-                    // Update previous hashrates for next iteration
-                    if args.watch && args.hashrate_alert.is_some() {
-                        previous_hashrates.insert(device.ip_address.clone(), stats.hashrate_mhs);
-                    }
-                } else {
-                    // Mark device as offline in cache if failed
-                    cache.mark_device_probed(&device.ip_address, false);
+                // Update previous hashrates for next iteration
+                if let Some(stats) = &stats_opt
+                    && args.watch
+                    && args.hashrate_alert.is_some()
+                {
+                    previous_hashrates.insert(device.ip_address.clone(), stats.hashrate_mhs);
                 }
 
                 device_stats.push(stats_opt);
@@ -350,6 +381,19 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
 
         // Update alert count
         alert_count += alerts.len();
+
+        // Add the stats to the cache file before printing, so a caller reading watch output
+        // does not race with our cache write, while keeping what other processes saved in between.
+        if args.watch
+            && !args.no_stats
+            && let Err(e) = DeviceCache::update(cache_path, |cache| {
+                for (device, stats) in devices.iter().zip(&device_stats) {
+                    cache.record_poll(&device.ip_address, stats.as_ref());
+                }
+            })
+        {
+            tracing::warn!("Failed to save cache: {e:#}");
+        }
 
         // Output results
         match args.format {
@@ -361,6 +405,9 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
                         "filter": if args.all { "all" } else { "online_only" },
                         "timestamp": chrono::Utc::now()
                     });
+                    if let Some(notice) = &notice {
+                        output["warning"] = serde_json::json!(notice);
+                    }
 
                     // Add type filter info if specified
                     if let Some(ref type_filter) = args.device_type {
@@ -445,6 +492,9 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
                         "summary": swarm_summary,
                         "timestamp": chrono::Utc::now()
                     });
+                    if let Some(notice) = &notice {
+                        output["warning"] = serde_json::json!(notice);
+                    }
 
                     // Add type filter info if specified
                     if let Some(ref type_filter) = args.device_type {
@@ -699,6 +749,9 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
                 }
 
                 if let Some(ref mut buffer) = output_buffer {
+                    if let Some(notice) = &notice {
+                        writeln!(buffer, "⚠️ {notice}")?;
+                    }
                     writeln!(
                         buffer,
                         "ℹ Total: {} device(s) {}{}",
@@ -742,14 +795,6 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
 
         if !args.watch {
             break;
-        }
-
-        // Save cache if we updated stats
-        if !args.no_stats
-            && !device_stats.is_empty()
-            && let Err(e) = cache.save(cache_path)
-        {
-            tracing::warn!("Failed to save cache: {}", e);
         }
 
         if !matches!(args.format, OutputFormat::Json) {

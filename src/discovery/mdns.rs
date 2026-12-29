@@ -3,9 +3,55 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
-use crate::api::{AxeOsClient, Device, DeviceStatus, DeviceType};
+use crate::api::{AxeOsClient, Device, DeviceStatus, DeviceType, clean_text};
+use crate::discovery::network::is_local_ip;
+
+/// The one mDNS daemon of this process. A daemon is a thread with sockets of its own that dropping
+/// the handle does not stop, so discoveries share it and take turns.
+static DAEMON: Mutex<Option<ServiceDaemon>> = Mutex::const_new(None);
+
+/// Send a command to the daemon, and try again for about 130 ms while its command queue is full.
+/// This blocks the thread, because a search also has to be stopped when it is dropped.
+fn retry_while_full<T>(mut send: impl FnMut() -> mdns_sd::Result<T>) -> mdns_sd::Result<T> {
+    for delay_ms in [1, 2, 4, 8, 16, 32, 64] {
+        match send() {
+            Err(mdns_sd::Error::Again) => std::thread::sleep(Duration::from_millis(delay_ms)),
+            sent => return sent,
+        }
+    }
+    send()
+}
+
+/// A search for one service type, which ends when this is dropped, also if discovery is cancelled.
+struct Browse<'a> {
+    daemon: &'a ServiceDaemon,
+    service_name: &'a str,
+}
+
+impl<'a> Browse<'a> {
+    fn start(
+        daemon: &'a ServiceDaemon,
+        service_name: &'a str,
+    ) -> mdns_sd::Result<(Self, flume::Receiver<ServiceEvent>)> {
+        let receiver = daemon.browse(service_name)?;
+        let browse = Self {
+            daemon,
+            service_name,
+        };
+        Ok((browse, receiver))
+    }
+}
+
+impl Drop for Browse<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = retry_while_full(|| self.daemon.stop_browse(self.service_name)) {
+            tracing::debug!("Failed to stop mDNS search: {e}");
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MdnsDiscovery {
@@ -75,13 +121,34 @@ impl MdnsDiscovery {
     }
 
     async fn scan_mdns_services(&self) -> Result<Vec<MdnsDevice>> {
-        let mdns = ServiceDaemon::new().context("Failed to create mDNS daemon")?;
+        let mut slot = DAEMON.lock().await;
+        let mdns = match slot.take() {
+            Some(mdns) => mdns,
+            None => ServiceDaemon::new().context("Failed to create mDNS daemon")?,
+        };
+        let mdns = slot.insert(mdns).clone();
         let mut discovered_devices = Vec::new();
 
         for service_name in &self.service_names {
-            let receiver = mdns
-                .browse(service_name)
-                .context("Failed to browse mDNS service")?;
+            let (_browse, receiver) = match Browse::start(&mdns, service_name) {
+                Ok(started) => started,
+                Err(e) => {
+                    // The next discovery starts a new daemon in place of one that shuts down.
+                    match retry_while_full(|| mdns.shutdown()) {
+                        Ok(_) => *slot = None,
+                        // It did not get the command and runs on, so a new one would be a second.
+                        Err(mdns_sd::Error::Again) => {
+                            tracing::warn!("The mDNS daemon is too busy to be shut down");
+                        }
+                        // It has ended, or it has the command and only the wake-up call failed.
+                        Err(e) => {
+                            tracing::debug!("Failed to shut down mDNS daemon: {e}");
+                            *slot = None;
+                        }
+                    }
+                    return Err(e).context("Failed to browse mDNS service");
+                }
+            };
 
             // Use timeout to limit discovery time
             let discovery_result = timeout(
@@ -124,7 +191,7 @@ impl MdnsDiscovery {
         match event {
             ServiceEvent::ServiceResolved(info) => {
                 let device = MdnsDevice {
-                    hostname: info.get_hostname().to_string(),
+                    hostname: clean_text(info.get_hostname()),
                     ip_addresses: info
                         .get_addresses()
                         .iter()
@@ -133,6 +200,7 @@ impl MdnsDiscovery {
                             // ScopedIp's Display implementation outputs a valid IP address string
                             scoped_ip.to_string().parse::<IpAddr>().ok()
                         })
+                        .filter(is_local_ip)
                         .collect(),
                     port: info.get_port(),
                     service_type: info.get_fullname().to_string(),
@@ -164,59 +232,14 @@ impl MdnsDiscovery {
         ip: &IpAddr,
         mdns_device: &MdnsDevice,
     ) -> Result<Option<Device>> {
-        let ip_str = ip.to_string();
-
         // Check if this looks like it could be an AxeOS device
         if !self.is_potential_axeos_device(mdns_device) {
             return Ok(None);
         }
 
-        // Try to connect to the device
+        let ip_str = ip.to_string();
         let client = AxeOsClient::with_timeout(&ip_str, Duration::from_secs(2))?;
-
-        // Quick health check
-        match timeout(Duration::from_secs(3), client.health_check()).await {
-            Ok(Ok(true)) => {
-                // Try to get detailed info
-                if let Ok(Ok(system_info)) =
-                    timeout(Duration::from_secs(3), client.get_system_info()).await
-                {
-                    let device_type = DeviceType::from(&system_info);
-
-                    let device = Device {
-                        name: system_info.hostname,
-                        ip_address: ip_str,
-                        device_type,
-                        serial_number: Some(system_info.mac_address),
-                        status: DeviceStatus::Online,
-                        discovered_at: chrono::Utc::now(),
-                        last_seen: chrono::Utc::now(),
-                        stats: None,
-                    };
-
-                    Ok(Some(device))
-                } else {
-                    // Health check passed but couldn't get system info
-                    // Still might be an AxeOS device
-                    let device = Device {
-                        name: mdns_device.hostname.clone(),
-                        ip_address: ip_str,
-                        device_type: DeviceType::Unknown,
-                        serial_number: None,
-                        status: DeviceStatus::Online,
-                        discovered_at: chrono::Utc::now(),
-                        last_seen: chrono::Utc::now(),
-                        stats: None,
-                    };
-
-                    Ok(Some(device))
-                }
-            }
-            _ => {
-                // Not reachable or not AxeOS
-                Ok(None)
-            }
-        }
+        Ok(identify_device(&client, ip_str, &mdns_device.hostname).await)
     }
 
     fn is_potential_axeos_device(&self, device: &MdnsDevice) -> bool {
@@ -263,6 +286,37 @@ impl MdnsDiscovery {
     }
 }
 
+/// Ask a responding device what it is. One that answers without usable system info may
+/// still be an AxeOS device, so it is kept under its mDNS name with an unknown type.
+async fn identify_device(
+    client: &AxeOsClient,
+    ip_address: String,
+    mdns_name: &str,
+) -> Option<Device> {
+    let probe_timeout = Duration::from_secs(3);
+    if !matches!(
+        timeout(probe_timeout, client.health_check()).await,
+        Ok(Ok(true))
+    ) {
+        return None;
+    }
+    let (name, device_type, serial_number) =
+        match timeout(probe_timeout, client.get_complete_device_info()).await {
+            Ok(Ok((info, device_type))) => (info.hostname, device_type, Some(info.mac_address)),
+            _ => (mdns_name.to_string(), DeviceType::Unknown, None),
+        };
+    Some(Device {
+        name,
+        ip_address,
+        device_type,
+        serial_number,
+        status: DeviceStatus::Online,
+        discovered_at: chrono::Utc::now(),
+        last_seen: chrono::Utc::now(),
+        stats: None,
+    })
+}
+
 /// Simple mDNS discovery function for quick use
 pub async fn discover_axeos_devices(timeout: Duration) -> Result<Vec<Device>> {
     let discovery = MdnsDiscovery::with_timeout(timeout);
@@ -282,6 +336,136 @@ pub async fn discover_with_services(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::fake_device::{FakeDevice, FakeFirmware, axeos_v2_15_info, nerdqaxe_v1_0_info};
+    use anyhow::bail;
+    use serial_test::serial;
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    /// A daemon on a port of its own.
+    fn local_daemon() -> Result<(ServiceDaemon, u16)> {
+        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        Ok((ServiceDaemon::new_with_port(port)?, port))
+    }
+
+    /// Make the daemon wait for room in the returned channel, and fill its command queue. It goes
+    /// on when the channel is dropped.
+    fn block_daemon(daemon: &ServiceDaemon, port: u16) -> Result<flume::Receiver<ServiceEvent>> {
+        fn dns_name(name: &str) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            for label in name.split('.') {
+                bytes.push(label.len() as u8);
+                bytes.extend(label.as_bytes());
+            }
+            bytes
+        }
+        let wait_for_events = |events: &flume::Receiver<ServiceEvent>, count| {
+            for _ in 0..1000 {
+                if events.len() >= count {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            bail!(
+                "the daemon sent {sent} of {count} events",
+                sent = events.len()
+            )
+        };
+
+        let events = daemon.browse("_block._tcp.local.")?;
+        wait_for_events(&events, 1)?;
+
+        // An mDNS response with 20 services, which is more than the 10 events there is room for.
+        let mut response = vec![0, 0, 0x84, 0, 0, 0, 0, 20, 0, 0, 0, 0];
+        for i in 0..20 {
+            let instance = dns_name(&format!("miner{i}._block._tcp.local."));
+            response.extend(dns_name("_block._tcp.local."));
+            response.extend([0, 12, 0, 1, 0, 0, 0, 120, 0, instance.len() as u8]);
+            response.extend(instance);
+        }
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?
+            .send_to(&response, (Ipv4Addr::LOCALHOST, port))?;
+        wait_for_events(&events, 10)?;
+
+        while daemon.get_metrics().is_ok() {}
+        assert_eq!(daemon.shutdown().err(), Some(mdns_sd::Error::Again));
+        Ok(events)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_daemon_that_cannot_be_shut_down_is_kept() -> Result<()> {
+        let services = vec!["_test._tcp.local.".to_string()];
+        let (daemon, port) = local_daemon()?;
+        let blocked = block_daemon(&daemon, port)?;
+        let previous = DAEMON.lock().await.replace(daemon.clone());
+
+        for _ in 0..2 {
+            let result = discover_with_services(services.clone(), Duration::from_millis(50)).await;
+            assert!(result.is_err());
+            assert!(DAEMON.lock().await.is_some(), "the running daemon was lost");
+        }
+
+        // Once the daemon has worked off its queue, it is the one that gets used.
+        drop(blocked);
+        while daemon.status().is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        daemon.status()?.recv_async().await?;
+        discover_with_services(services.clone(), Duration::from_millis(50)).await?;
+
+        // One that has ended is replaced.
+        daemon.shutdown()?.recv_async().await?;
+        let result = discover_with_services(services, Duration::from_millis(50)).await;
+        assert!(result.is_err());
+        let mut slot = DAEMON.lock().await;
+        assert!(slot.is_none());
+        *slot = previous;
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_search_is_stopped_when_the_queue_has_room_again() -> Result<()> {
+        let (daemon, port) = local_daemon()?;
+        let (browse, events) = Browse::start(&daemon, "_test._tcp.local.")?;
+        let blocked = block_daemon(&daemon, port)?;
+
+        let unblock = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            drop(blocked);
+        });
+        drop(browse);
+        assert!(unblock.join().is_ok());
+
+        let stopped = std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(3)).ok())
+            .take(10)
+            .any(|event| matches!(event, ServiceEvent::SearchStopped(_)));
+        while daemon.status().is_err() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        daemon.shutdown()?.recv()?;
+        assert!(stopped, "the search goes on");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_nerdqaxe_is_not_identified_by_its_chip_alone() -> Result<()> {
+        // Both boards report a BM1370; only the NerdQAxe++ has four of them.
+        for (info, expected) in [
+            (nerdqaxe_v1_0_info(), DeviceType::NerdqaxePlus),
+            (axeos_v2_15_info(), DeviceType::BitaxeGamma),
+        ] {
+            let fake = FakeDevice::start(info, FakeFirmware::IgnoresEverything).await?;
+            let client = AxeOsClient::new(&fake.url)?;
+            let device = identify_device(&client, fake.address.clone(), "miner.local.")
+                .await
+                .context("the device answers")?;
+            assert_eq!(device.device_type, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_mdns_discovery_creation() {
@@ -341,6 +525,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_discover_axeos_devices() {
         // This test will typically find no devices in CI environments
         // but verifies the function doesn't panic
@@ -354,6 +539,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_discover_with_services() {
         let services = vec!["_test._tcp.local.".to_string()];
         let result = discover_with_services(services, Duration::from_millis(100)).await;
@@ -450,8 +636,6 @@ mod tests {
 
     #[test]
     fn test_mdns_device_structure() {
-        use std::net::Ipv4Addr;
-
         let mut txt_records = HashMap::new();
         txt_records.insert("version".to_string(), "2.0.0".to_string());
         txt_records.insert("model".to_string(), "Bitaxe Max".to_string());
@@ -571,5 +755,30 @@ mod tests {
 
         // Should be detected by multiple criteria
         assert!(discovery.is_potential_axeos_device(&device));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial]
+    async fn test_repeated_discovery_does_not_leave_daemons_behind() -> Result<()> {
+        let services = vec!["_test._tcp.local.".to_string()];
+        for _ in 0..3 {
+            discover_with_services(services.clone(), Duration::from_millis(50)).await?;
+            // One that is cancelled half-way must not leave anything behind either.
+            let _ = timeout(
+                Duration::from_millis(10),
+                discover_with_services(services.clone(), Duration::from_secs(5)),
+            )
+            .await;
+        }
+
+        let mut daemons = 0;
+        for task in std::fs::read_dir("/proc/self/task")? {
+            // Threads of other tests can end at any time.
+            let name = std::fs::read_to_string(task?.path().join("comm")).unwrap_or_default();
+            daemons += usize::from(name.trim() == "mDNS_daemon");
+        }
+        assert_eq!(daemons, 1);
+        Ok(())
     }
 }

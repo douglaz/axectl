@@ -1,3 +1,4 @@
+pub mod address;
 pub mod bitaxe;
 pub mod client;
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use ipnetwork::{IpNetwork, Ipv4Network};
 use local_ip_address::local_ip;
 use std::net::{IpAddr, Ipv4Addr};
@@ -59,6 +59,46 @@ pub fn parse_network(network_str: &str) -> Result<IpNetwork> {
     network_str
         .parse()
         .context("Failed to parse network string")
+}
+
+/// Whether discovery may contact an address: private, loopback, link-local or shared
+/// (100.64.0.0/10), but never public.
+pub fn is_local_ip(ip: &IpAddr) -> bool {
+    is_private_ip(ip)
+        || match ip {
+            IpAddr::V4(ipv4) => {
+                let octets = ipv4.octets();
+                ipv4.is_loopback()
+                    || ipv4.is_link_local()
+                    || (octets[0] == 100 && octets[1] & 0xc0 == 64)
+            }
+            IpAddr::V6(_) => false,
+        }
+}
+
+/// Whether a cached device address string (IP or IP:port) points to a local/private host.
+pub fn is_local_address(addr: &str) -> bool {
+    if let Ok(ip) = addr.parse::<IpAddr>() {
+        return is_local_ip(&ip);
+    }
+    if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+        return is_local_ip(&sock.ip());
+    }
+    false
+}
+
+/// Refuse to scan public addresses, and IPv4 ranges above 65536 addresses. Of an IPv6 range
+/// `get_network_addresses` takes the first 1000 only.
+pub fn ensure_scannable(network: &IpNetwork) -> Result<()> {
+    ensure!(
+        is_local_ip(&network.network()) && is_local_ip(&network.broadcast()),
+        "Refusing to scan {network}: it is not a private network"
+    );
+    ensure!(
+        network.is_ipv6() || network.prefix() >= 16,
+        "Refusing to scan {network}: the largest range is a /16"
+    );
+    Ok(())
 }
 
 /// Get all IP addresses in a network range
@@ -128,6 +168,27 @@ mod tests {
         let network = parse_network("10.0.0.0/8")?;
         assert!(matches!(network, IpNetwork::V4(_)));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_only_small_local_networks_are_scannable() -> Result<()> {
+        for (network, scannable) in [
+            ("192.168.1.0/24", true),
+            ("10.1.0.0/16", true),
+            ("100.100.1.0/24", true),
+            ("127.0.0.1/32", true),
+            ("fe80::/64", true),
+            ("10.0.0.0/15", false),
+            ("0.0.0.0/0", false),
+            ("8.8.8.0/24", false),
+            ("192.0.0.0/8", false),
+            ("2001:db8::/126", false),
+            ("::/0", false),
+        ] {
+            let network = parse_network(network)?;
+            assert_eq!(ensure_scannable(&network).is_ok(), scannable, "{network}");
+        }
         Ok(())
     }
 

@@ -151,16 +151,20 @@ impl FromStr for DeviceFilter {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
+        // Accept every spelling axectl prints: "bitaxe_gamma" (JSON), "Bitaxe Gamma" (tables).
+        let name = s.to_lowercase().replace(['_', ' '], "-");
+        match name.as_str() {
             "all" => Ok(DeviceFilter::All),
             "bitaxe" => Ok(DeviceFilter::AnyBitaxe),
-            "nerdqaxe" => Ok(DeviceFilter::AnyNerdQaxe),
-            _ => {
-                // Try to parse as specific device type
-                DeviceType::from_str(s)
-                    .map(DeviceFilter::Specific)
-                    .map_err(|e| e.to_string())
-            }
+            "nerdqaxe" | "nerdqaxe++" => Ok(DeviceFilter::AnyNerdQaxe),
+            _ => DeviceType::from_str(&name)
+                .map(DeviceFilter::Specific)
+                .map_err(|_| {
+                    format!(
+                        "unknown device type '{s}'; use all, bitaxe, nerdqaxe, {types}",
+                        types = DeviceType::VARIANTS.join(", ")
+                    )
+                }),
         }
     }
 }
@@ -403,7 +407,11 @@ pub(crate) fn pool_connected_from(
 /// Share of rejected shares in percent, if any shares were submitted.
 pub fn reject_percent(accepted: u64, rejected: u64) -> Option<f64> {
     let total = accepted + rejected;
-    (total > 0).then(|| rejected as f64 * 100.0 / total as f64)
+    if total > 0 {
+        Some(rejected as f64 * 100.0 / total as f64)
+    } else {
+        None
+    }
 }
 
 /// `list` flags a device whose core voltage reads more than 5% below its setting.
@@ -451,18 +459,6 @@ pub struct WifiNetwork {
 }
 
 // Helper functions for conversions
-
-impl From<&SystemInfoResponse> for DeviceType {
-    fn from(info: &SystemInfoResponse) -> Self {
-        match info.asic_model.to_lowercase().as_str() {
-            s if s.contains("bm1366") => DeviceType::BitaxeUltra,
-            s if s.contains("bm1368") => DeviceType::BitaxeMax,
-            s if s.contains("bm1370") => DeviceType::BitaxeGamma,
-            s if s.contains("s21") || s.contains("nerdqaxe") => DeviceType::NerdqaxePlus,
-            _ => DeviceType::Unknown,
-        }
-    }
-}
 
 impl DeviceStats {
     pub fn from_api_responses(info: &SystemInfoResponse, stats: &SystemStatsResponse) -> Self {
@@ -610,6 +606,34 @@ pub enum DetectedDeviceType {
     Unknown,
 }
 
+/// Replace the characters with which text from the network could control a terminal or reorder
+/// what it shows.
+pub fn clean_text(text: &str) -> String {
+    text.replace(
+        |c: char| {
+            c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        },
+        "\u{fffd}",
+    )
+}
+
+fn clean_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = clean_text(text),
+        Value::Array(items) => items.iter_mut().for_each(clean_strings),
+        Value::Object(fields) => fields.values_mut().for_each(clean_strings),
+        _ => {}
+    }
+}
+
+/// Parse JSON that holds text from a device, with `clean_text` applied to every string value.
+pub fn parse_untrusted_json<T: serde::de::DeserializeOwned>(json: &str) -> Result<T> {
+    let mut value: Value = serde_json::from_str(json)?;
+    clean_strings(&mut value);
+    Ok(serde_json::from_value(value)?)
+}
+
 /// Unified device response that can handle different device types
 #[derive(Debug, Clone)]
 pub enum DeviceResponse {
@@ -620,16 +644,17 @@ pub enum DeviceResponse {
 impl DeviceResponse {
     /// Parse a raw JSON response into the appropriate device response
     pub fn from_json(json: &str) -> Result<Self> {
-        let value: Value = serde_json::from_str(json)?;
+        let value: Value = parse_untrusted_json(json)?;
         let device_type = detect_device_type(&value);
 
         match device_type {
             DetectedDeviceType::Bitaxe => {
-                let response: super::bitaxe::BitaxeInfoResponse = serde_json::from_str(json)?;
+                let response: super::bitaxe::BitaxeInfoResponse = serde_json::from_value(value)?;
                 Ok(DeviceResponse::Bitaxe(response))
             }
             DetectedDeviceType::NerdQaxe => {
-                let response: super::nerdqaxe::NerdQaxeInfoResponse = serde_json::from_str(json)?;
+                let response: super::nerdqaxe::NerdQaxeInfoResponse =
+                    serde_json::from_value(value)?;
                 Ok(DeviceResponse::NerdQaxe(response))
             }
             DetectedDeviceType::Unknown => Err(anyhow!(
@@ -886,33 +911,6 @@ mod tests {
     }
 
     #[test]
-    fn test_device_type_conversion_bitaxe() {
-        let system_info = SystemInfoResponse {
-            asic_model: "BM1368".to_string(),
-            board_version: "204".to_string(),
-            firmware_version: "2.0.0".to_string(),
-            mac_address: "AA:BB:CC:DD:EE:FF".to_string(),
-            hostname: "bitaxe-test".to_string(),
-            wifi_ssid: None,
-            wifi_status: None,
-            wifi_rssi: None,
-            pool_url: "stratum+tcp://test.pool.com".to_string(),
-            pool_port: 4334,
-            pool_user: "bc1qtest123".to_string(),
-            frequency: 485,
-            voltage: 1200.0,
-            fanspeed: 75,
-            temp: 65.5,
-            power: 15.8,
-            running_time: 3600,
-            ..Default::default()
-        };
-
-        let device_type = DeviceType::from(&system_info);
-        assert!(matches!(device_type, DeviceType::BitaxeMax));
-    }
-
-    #[test]
     fn test_device_stats_from_api_responses() {
         let system_info = SystemInfoResponse {
             asic_model: "BM1368".to_string(),
@@ -1118,6 +1116,28 @@ mod tests {
         );
         assert_eq!(DeviceType::from_cli_name("bitaxe"), None); // Ambiguous
         assert_eq!(DeviceType::from_cli_name("invalid"), None);
+    }
+
+    #[test]
+    fn test_device_filter_parses_every_printed_type_name() -> Result<()> {
+        for device_type in DeviceType::all_types() {
+            let json_name = serde_json::to_value(device_type)?;
+            for name in [
+                json_name.as_str().unwrap_or_default(),
+                device_type.as_str(),
+                device_type.cli_name(),
+                &device_type.to_string(),
+            ] {
+                let filter = DeviceFilter::from_str(name).map_err(anyhow::Error::msg)?;
+                for other in DeviceType::all_types() {
+                    assert_eq!(filter.matches(other), other == device_type, "{name}");
+                }
+            }
+        }
+        for name in ["", "gamma", "bitaxe-gama", "bitaxe-gamma,nerdqaxe"] {
+            assert!(DeviceFilter::from_str(name).is_err(), "'{name}'");
+        }
+        Ok(())
     }
 
     #[test]
