@@ -49,12 +49,14 @@ fn is_segwit(address: &str) -> bool {
                 .filter(|(bit, _)| (sum >> (25 + bit)) & 1 == 1)
                 .fold(shifted, |acc, (_, generator)| acc ^ generator)
         });
-    // Version, then a 20-byte (32 characters) or 32-byte (52 characters) program, then 6
-    // checksum characters.
-    matches!(
-        (values.first(), values.len(), checksum),
-        (Some(0), 39 | 59, 1) | (Some(1), 59, 0x2bc830a3)
-    )
+    // Version, then a 20-byte (32 chars, 0 pad bits) or 32-byte (52 chars, 4 zero pad bits
+    // in the final 5-bit group per BIP 173 / BIP 350) program, then 6 checksum characters.
+    let valid_padding = values.len() == 39 || (values.len() == 59 && values[52] & 0x0f == 0);
+    valid_padding
+        && matches!(
+            (values.first(), values.len(), checksum),
+            (Some(0), 39 | 59, 1) | (Some(1), 59, 0x2bc830a3)
+        )
 }
 
 /// Base58Check P2PKH or P2SH address, mainnet or testnet.
@@ -117,6 +119,9 @@ mod tests {
             // worker name already appended
             "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4.miner",
             "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 ",
+            // valid checksum, non-zero padding bits in 32-byte witness program
+            "bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpkp59k4",
+            "bc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpuk5vwf",
         ] {
             assert!(ensure_payout_address(invalid).is_err(), "'{invalid}'");
         }

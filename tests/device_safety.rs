@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 /// Escape sequences in both encodings, a line break and a right-to-left override.
-const EVIL: &str = "a\u{1b}]0;owned\u{7}\u{9b}2J\r\n\u{202e}b";
+const EVIL: &str = "a\u{1b}]0;owned\u{7}\u{9b}2J\r\n\u{061c}\u{202e}b";
 
 fn info(changes: Value) -> Value {
     let mut info = json!({
@@ -137,5 +137,20 @@ fn test_public_networks_are_not_scanned() -> Result<()> {
     let output = axectl(&dir, &args)?;
     assert!(!output.status.success(), "{}", text(&output));
     assert!(text(&output).contains("Refusing to scan"));
+    Ok(())
+}
+
+#[test]
+fn test_zero_intervals_are_refused() -> Result<()> {
+    for args in [
+        &["list", "--watch", "--interval", "0"][..],
+        &["monitor", "--interval", "0"],
+        &["monitor", "--discover", "--discover-interval", "0"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_axectl"))
+            .args(args)
+            .output()?;
+        assert!(!output.status.success(), "{args:?} exited 0");
+    }
     Ok(())
 }

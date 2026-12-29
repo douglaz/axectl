@@ -15,6 +15,7 @@
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 use super::models::{CommandResult, clean_text};
 
@@ -183,6 +184,9 @@ const MIN_FAN_PERCENT: u64 = 20;
 
 /// ASIC frequencies axectl sends, in MHz.
 const FREQUENCY_MHZ: std::ops::RangeInclusive<f64> = 50.0..=1000.0;
+
+/// Largest PID gain NerdQAxe++ v1.1 represents (scaled by 100 into uint16_t).
+const MAX_PID_GAIN: f64 = 655.35;
 
 /// Write-only keys: never shown in output and never present in `/api/system/info`.
 const SECRET_KEYS: &[&str] = &["wifiPass", "stratumPassword", "fallbackStratumPassword"];
@@ -369,16 +373,58 @@ impl SettingsUpdate {
             .collect()
     }
 
+    /// Target pool slot for a flat stratum key, preferring an index changed in this same write.
+    fn target_pool_index(&self, target: PoolTarget, info: &Value) -> u64 {
+        let (index_key, default_index) = match target {
+            PoolTarget::Primary => ("primaryPoolIndex", 0),
+            PoolTarget::Fallback => ("secondaryPoolIndex", 1),
+        };
+        self.values
+            .get(index_key)
+            .and_then(Value::as_u64)
+            .or_else(|| info.get(index_key).and_then(Value::as_u64))
+            .unwrap_or(default_index)
+    }
+
     /// Build the PATCH body for one device, from its current `/api/system/info` answer.
-    pub fn patch_body(&self, info: &Value) -> Value {
+    pub fn patch_body(&self, info: &Value) -> Result<Value> {
         let dialect = Dialect::detect(info);
+        if dialect.pools_array && self.values.get("fallbackStratumURL") == Some(&json!("")) {
+            bail!(
+                "clearing 'fallbackStratumURL' with \"\" is not supported on AxeOS v2.15+                  (pools array firmware); nothing was sent"
+            );
+        }
+
         let mut body = SettingsMap::new();
         let mut primary = SettingsMap::new();
         let mut secondary = SettingsMap::new();
+        let mut explicit_pools: Option<Vec<Value>> = None;
 
         for (key, value) in &self.values {
             if FAN_KEYS.contains(&key.as_str()) {
                 body.insert(dialect.manual_fan_key.to_string(), value.clone());
+            } else if key == "pools"
+                && let Some(entries) = value.as_array()
+            {
+                let mut merged = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let Some(fields) = entry.as_object() else {
+                        merged.push(entry.clone());
+                        continue;
+                    };
+                    let Some(id) = fields.get("id").and_then(Value::as_u64) else {
+                        merged.push(entry.clone());
+                        continue;
+                    };
+                    let mut overrides = SettingsMap::new();
+                    for (k, v) in fields {
+                        if k != "id" {
+                            overrides.insert(k.clone(), v.clone());
+                        }
+                    }
+                    merged.push(pool_entry(info, id, overrides));
+                }
+                explicit_pools = Some(merged);
             } else if dialect.pools_array
                 && let Some((target, field)) = pool_target(key)
             {
@@ -391,31 +437,49 @@ impl SettingsUpdate {
             }
         }
 
-        let mut pools = Vec::new();
-        for (overrides, index_key, default_index) in [
-            (primary, "primaryPoolIndex", 0),
-            (secondary, "secondaryPoolIndex", 1),
-        ] {
-            if overrides.is_empty() {
-                continue;
-            }
-            let index = info
-                .get(index_key)
-                .and_then(Value::as_u64)
-                .unwrap_or(default_index);
-            pools.push(pool_entry(info, index, overrides));
-        }
-        if !pools.is_empty() {
+        if let Some(pools) = explicit_pools {
             body.insert("pools".to_string(), Value::Array(pools));
+        } else {
+            let mut by_slot: BTreeMap<u64, SettingsMap> = BTreeMap::new();
+            for (overrides, target) in [
+                (primary, PoolTarget::Primary),
+                (secondary, PoolTarget::Fallback),
+            ] {
+                if overrides.is_empty() {
+                    continue;
+                }
+                let index = self.target_pool_index(target, info);
+                let slot = by_slot.entry(index).or_default();
+                for (field, val) in overrides {
+                    if let Some(existing) = slot.get(&field)
+                        && existing != &val
+                    {
+                        bail!(
+                            "conflicting primary and fallback values for pool slot {index}                              field '{field}', nothing was sent"
+                        );
+                    }
+                    slot.insert(field, val);
+                }
+            }
+            if !by_slot.is_empty() {
+                let pools = by_slot
+                    .into_iter()
+                    .map(|(index, overrides)| pool_entry(info, index, overrides))
+                    .collect();
+                body.insert("pools".to_string(), Value::Array(pools));
+            }
         }
-        Value::Object(body)
+        Ok(Value::Object(body))
     }
 
     /// Compare what was written with what the device now reports.
     pub fn check(&self, info: &Value) -> Vec<FieldCheck> {
         self.values
             .iter()
-            .map(|(key, sent)| check_field(key, sent, info))
+            .map(|(key, sent)| {
+                let slot = pool_target(key).map(|(t, _)| self.target_pool_index(t, info));
+                check_field(key, sent, slot, info)
+            })
             .collect()
     }
 
@@ -424,14 +488,18 @@ impl SettingsUpdate {
     pub fn check_against(&self, before: &Value, after: &Value) -> Vec<FieldCheck> {
         let mut checks = self.check(after);
         for check in &mut checks {
-            check.changed = reported_value(&check.key, before) != reported_value(&check.key, after);
+            let slot_after = pool_target(&check.key).map(|(t, _)| self.target_pool_index(t, after));
+            let slot_before =
+                pool_target(&check.key).map(|(t, _)| self.target_pool_index(t, before));
+            check.changed = reported_value(&check.key, slot_before, before)
+                != reported_value(&check.key, slot_after, after);
             if check.result != FieldResult::Applied || check.note.is_some() {
                 continue;
             }
             let Some(sent) = self.values.get(&check.key) else {
                 continue;
             };
-            let unchanged = reported_value(&check.key, before)
+            let unchanged = reported_value(&check.key, slot_before, before)
                 .is_some_and(|old| values_match(&check.key, sent, old));
             if unchanged {
                 check.note = Some("it already had this value".to_string());
@@ -532,6 +600,18 @@ fn check_entries(key: &str, value: &Value) -> Option<String> {
         if key == "pools" && fields.get("id").and_then(Value::as_u64).is_none() {
             problems.push(format!("'pools' entry {position} needs a numeric 'id'"));
         }
+        if key == "fans" {
+            let manual = fields.get("mode").is_some_and(|v| {
+                v == &json!(0)
+                    || v == &json!(false)
+                    || v.as_str().is_some_and(|m| m.eq_ignore_ascii_case("manual"))
+            });
+            if manual && !fields.contains_key("manualSpeed") {
+                problems.push(format!(
+                    "'fans' entry {position}: manual fan mode also needs 'manualSpeed'"
+                ));
+            }
+        }
     }
     (!problems.is_empty()).then(|| problems.join("; "))
 }
@@ -560,11 +640,14 @@ fn check_value(key: &str, value: &Value) -> Option<String> {
     if key == "overheat_mode" && !(value.is_boolean() || value.as_u64().is_some_and(|v| v <= 1)) {
         return Some("'overheat_mode' must be true/false, 0 or 1".to_string());
     }
-    // A negative gain would slow the fan as the chip heats up.
+    // A negative gain would slow the fan as the chip heats up, and values above 655.35
+    // overflow NerdQAxe++ v1.1's uint16_t (gain * 100) representation.
     if matches!(key, "pidP" | "pidI" | "pidD" | "p" | "i" | "d")
-        && !value.as_f64().is_some_and(|gain| gain >= 0.0)
+        && !value
+            .as_f64()
+            .is_some_and(|gain| gain.is_finite() && (0.0..=MAX_PID_GAIN).contains(&gain))
     {
-        return Some(format!("'{key}' must be a number, 0 or above"));
+        return Some(format!("'{key}' must be a number from 0 to {MAX_PID_GAIN}"));
     }
     if matches!(key, "stratumURL" | "fallbackStratumURL")
         && !value.as_str().is_some_and(is_pool_url)
@@ -720,18 +803,19 @@ fn structured_match(sent: &Value, actual: &Value) -> bool {
 /// The value the device reports for a written key. On AxeOS v2.15+ pool fields are read from
 /// the `pools` entry they were written to, since some exist only there. NerdQAxe++ v1.1
 /// reports `poolMode` and `poolBalance` inside its `stratum` object.
-fn reported_value<'a>(key: &str, info: &'a Value) -> Option<&'a Value> {
+fn reported_value<'a>(key: &str, target_slot: Option<u64>, info: &'a Value) -> Option<&'a Value> {
     if let Some(pools) = info.get("pools").and_then(Value::as_array)
         && let Some((target, field)) = pool_target(key)
     {
-        let (index_key, default_index) = match target {
-            PoolTarget::Primary => ("primaryPoolIndex", 0),
-            PoolTarget::Fallback => ("secondaryPoolIndex", 1),
-        };
-        let index = info
-            .get(index_key)
-            .and_then(Value::as_u64)
-            .unwrap_or(default_index);
+        let index = target_slot.unwrap_or_else(|| {
+            let (index_key, default_index) = match target {
+                PoolTarget::Primary => ("primaryPoolIndex", 0),
+                PoolTarget::Fallback => ("secondaryPoolIndex", 1),
+            };
+            info.get(index_key)
+                .and_then(Value::as_u64)
+                .unwrap_or(default_index)
+        });
         return pools
             .iter()
             .find(|p| p.get("id").and_then(Value::as_u64) == Some(index))
@@ -744,7 +828,7 @@ fn reported_value<'a>(key: &str, info: &'a Value) -> Option<&'a Value> {
     })
 }
 
-fn check_field(key: &str, sent: &Value, info: &Value) -> FieldCheck {
+fn check_field(key: &str, sent: &Value, target_slot: Option<u64>, info: &Value) -> FieldCheck {
     let shown = redact(key, sent);
     let unchecked = |result: FieldResult, note: &str| FieldCheck {
         key: key.to_string(),
@@ -760,7 +844,7 @@ fn check_field(key: &str, sent: &Value, info: &Value) -> FieldCheck {
             "write-only; the device does not report it",
         );
     }
-    let Some(actual) = reported_value(key, info) else {
+    let Some(actual) = reported_value(key, target_slot, info) else {
         // AxeOS v2.11+ (the release that added these keys and manualFanSpeed) stores them
         // without reporting them (system_api_json.c).
         let axeos_with_keys =
@@ -1154,7 +1238,7 @@ mod tests {
             r#"{"stratumUser": "bc1qnew.nerdqaxe12", "stratumPort": 3333, "frequency": 525,
                 "coreVoltage": 1150, "manualFanSpeed": 70}"#,
         )?;
-        let body = update.patch_body(&nerdqaxe_info());
+        let body = update.patch_body(&nerdqaxe_info())?;
         assert_eq!(
             body,
             json!({
@@ -1171,9 +1255,9 @@ mod tests {
     #[test]
     fn test_fan_key_follows_the_device() -> Result<()> {
         let update = SettingsUpdate::fan_speed(55)?;
-        let nerdqaxe_body = update.patch_body(&nerdqaxe_info());
+        let nerdqaxe_body = update.patch_body(&nerdqaxe_info())?;
         assert_eq!(nerdqaxe_body, json!({"autofanspeed": 0, "fanspeed": 55}));
-        let axeos_body = update.patch_body(&axeos_pools_info());
+        let axeos_body = update.patch_body(&axeos_pools_info())?;
         assert_eq!(axeos_body, json!({"autofanspeed": 0, "manualFanSpeed": 55}));
         for percent in [0, 19, 101] {
             assert!(SettingsUpdate::fan_speed(percent).is_err(), "{percent}");
@@ -1187,7 +1271,7 @@ mod tests {
         let update = SettingsUpdate::from_json_str(
             r#"{"stratumUser": "bc1qnew.gamma", "fallbackStratumPort": 5555, "hostname": "g2"}"#,
         )?;
-        let body = update.patch_body(&axeos_pools_info());
+        let body = update.patch_body(&axeos_pools_info())?;
         assert_eq!(
             body,
             json!({
@@ -1295,7 +1379,7 @@ mod tests {
         let mut info = axeos_pools_info();
         info["pools"][1]["id"] = json!(3);
         let update = SettingsUpdate::from_json_str(r#"{"fallbackStratumUser": "bc1qnew.gamma"}"#)?;
-        let body = update.patch_body(&info);
+        let body = update.patch_body(&info)?;
         assert_eq!(
             body,
             json!({"pools": [{"id": 1, "stratumUser": "bc1qnew.gamma", "stratumPassword": "*****"}]})
@@ -1341,6 +1425,80 @@ mod tests {
         let mut info = nerdqaxe_info();
         info["fans"] = json!([{"mode": 2, "manualSpeed": 60}]);
         assert_eq!(update.check(&info)[0].result, FieldResult::NotApplied);
+        Ok(())
+    }
+
+    #[test]
+    fn test_per_fan_manual_mode_requires_manual_speed_and_bounds_pid() -> Result<()> {
+        for bad in [
+            r#"{"fans": [{"mode": 0}]}"#,
+            r#"{"fans": [{"mode": false}]}"#,
+            r#"{"fans": [{"mode": "manual"}]}"#,
+            r#"{"fans": [{"mode": "MANUAL"}]}"#,
+            r#"{"fans": [{"mode": 0, "manualSpeed": 10}]}"#,
+            r#"{"fans": [{"pid": {"p": 655.36}}]}"#,
+            r#"{"pidP": 655.36}"#,
+            r#"{"pidI": 1000}"#,
+        ] {
+            assert!(SettingsUpdate::from_json_str(bad).is_err(), "{bad}");
+        }
+        for ok in [
+            r#"{"fans": [{"mode": 0, "manualSpeed": 20}]}"#,
+            r#"{"fans": [{"mode": "manual", "manualSpeed": 60}]}"#,
+            r#"{"fans": [{"mode": 2, "pid": {"p": 655.35, "i": 0.1, "d": 10}}]}"#,
+            r#"{"pidP": 655.35, "pidI": 0, "pidD": 10}"#,
+        ] {
+            assert!(SettingsUpdate::from_json_str(ok).is_ok(), "{ok}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_explicit_pools_update_merges_and_preserves_password() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(
+            r#"{"pools": [{"id": 1, "stratumUser": "bc1qnew.gamma"}]}"#,
+        )?;
+        let body = update.patch_body(&axeos_pools_info())?;
+        let entry = &body["pools"][0];
+        assert_eq!(entry["id"], json!(1));
+        assert_eq!(entry["stratumUser"], json!("bc1qnew.gamma"));
+        assert_eq!(entry["stratumPassword"], json!("*****"));
+        assert_eq!(
+            entry["stratumURL"],
+            axeos_pools_info()["pools"][1]["stratumURL"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_pool_index_and_flat_user_write_to_requested_slot() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(
+            r#"{"primaryPoolIndex": 1, "stratumUser": "bc1qnew.gamma"}"#,
+        )?;
+        let info = axeos_pools_info();
+        let body = update.patch_body(&info)?;
+        assert_eq!(body["primaryPoolIndex"], json!(1));
+        assert_eq!(body["pools"][0]["id"], json!(1));
+        assert_eq!(body["pools"][0]["stratumUser"], json!("bc1qnew.gamma"));
+        assert_eq!(body["pools"][0]["stratumPassword"], json!("*****"));
+
+        let mut after = info.clone();
+        after["primaryPoolIndex"] = json!(1);
+        after["pools"][1]["stratumUser"] = json!("bc1qnew.gamma");
+        assert!(
+            update
+                .check_against(&info, &after)
+                .iter()
+                .all(|c| c.result == FieldResult::Applied)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_fallback_url_is_refused_on_axeos_pools_dialect() -> Result<()> {
+        let update = SettingsUpdate::from_json_str(r#"{"fallbackStratumURL": ""}"#)?;
+        assert!(update.patch_body(&nerdqaxe_info()).is_ok());
+        assert!(update.patch_body(&axeos_pools_info()).is_err());
         Ok(())
     }
 
