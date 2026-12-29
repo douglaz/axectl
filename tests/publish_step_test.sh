@@ -129,10 +129,17 @@ publish
 check "publishes when the failed upload is run again" published
 with_release old; FAIL_AFTER_UPLOADS=3 FAIL="--method DELETE" publish
 check "fails when the staged files cannot be removed" eval '[[ "$status" != 0 ]] && staged_files > /dev/null'
+with_release old; FAIL="git/refs/tags/latest-master"; publish
+check "keeps the old release when moving the tag fails" eval '[[ "$status" != 0 ]] && release_is old'
+check "removes staged files when moving the tag fails" eval '! staged_files > /dev/null'
+
 with_release old; FAIL="-f name=axectl.sh"; publish
 check "reports a failed rename" test "$status" != 0
+check "advances the tag before rename so older commits cannot downgrade" eval '[[ "$(cat "$S/tag")" == new ]]'
 check "removes the staged files when a rename fails" eval '! staged_files > /dev/null'
-FAIL=; publish
+FAIL=; STATUS=behind; publish
+check "refuses an older commit after a failed rename" eval '[[ "$status" != 0 ]]'
+FAIL=; STATUS=identical; publish
 check "completes the release when the failed run is run again" published
 
 with_release none; publish

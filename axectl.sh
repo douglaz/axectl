@@ -74,34 +74,11 @@ detect_platform() {
     esac
 }
 
-# Get latest release version from GitHub
+# Follow the rolling latest-master release by default, or an explicit tag via AXECTL_VERSION.
+# Avoiding the /releases list keeps selection deterministic when stable tags also exist and
+# avoids GitHub API rate limits.
 get_latest_version() {
-    # Get the latest release (including pre-releases since they pass CI)
-    local releases=$(fetch 15 "https://api.github.com/repos/$REPO/releases" 2>/dev/null)
-    
-    # Check if jq is available for proper JSON parsing
-    if command -v jq >/dev/null 2>&1; then
-        # Check if the response is an array (successful) or an object (error/rate limit)
-        local is_array=$(echo "$releases" | jq -r 'if type == "array" then "yes" else "no" end' 2>/dev/null)
-        if [[ "$is_array" == "yes" ]]; then
-            local latest_version=$(echo "$releases" | jq -r '.[0].tag_name // empty' 2>/dev/null)
-            if [[ -n "$latest_version" ]]; then
-                echo "$latest_version"
-                return
-            fi
-        fi
-    else
-        # Fallback to grep-based parsing (less reliable but works without jq)
-        # Get the first tag_name from the JSON response
-        local tag_name=$(echo "$releases" | grep -m1 '"tag_name":' | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')
-        if [[ -n "$tag_name" ]]; then
-            echo "$tag_name"
-            return
-        fi
-    fi
-    
-    # Fall back to latest-master if API call fails or no releases found
-    echo "latest-master"
+    echo "${AXECTL_VERSION:-latest-master}"
 }
 
 would_overwrite_wrapper() {
@@ -129,23 +106,36 @@ published_digest() {
 # Whether $1 exists and has not changed for more than 10 minutes
 too_old() { [[ -n "$(find "$1" -prune -mmin +10 2>/dev/null)" ]]; }
 
-# Take the update lock without waiting. flock ends with the process that holds it.
-# macOS has no flock: there, a lock folder that is too old for a running update
-# (see the fetch limits) was left by a killed one.
-try_lock() {
-    local dir="${LOCK_FILE}.d"
-    if command -v flock >/dev/null 2>&1; then
-        flock -n 9
-        return
+# Whether lock directory $1 was left behind by a dead or timed-out update.
+lock_stale() {
+    local dir="$1" pid
+    too_old "$dir" && return 0
+    if [[ -f "$dir/pid" ]]; then
+        pid=$(cat "$dir/pid" 2>/dev/null) || return 1
+        [[ "$pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$pid" 2>/dev/null && return 0
     fi
+    return 1
+}
+
+# Take the update lock without waiting. Always uses one atomic lock directory protocol per
+# install directory so processes with different PATHs contend on the same lock. A lock folder
+# whose owner died or that is older than the fetch limits (10 minutes) is reclaimed safely one
+# process at a time.
+try_lock() {
+    local dir="${LOCK_FILE}.d" my_pid="$1"
     ! too_old "${dir}.reclaim" || rmdir "${dir}.reclaim" 2>/dev/null || true
-    # One process at a time removes an old lock, and looks at its age again first:
+    # One process at a time removes a stale lock, and checks again inside the guard:
     # another one may have replaced the old lock with its own since the first look
-    if too_old "$dir" && mkdir "${dir}.reclaim" 2>/dev/null; then
-        ! too_old "$dir" || { mv "$dir" "${dir}.old.$$" && rm -rf "${dir}.old.$$"; } 2>/dev/null || true
+    if lock_stale "$dir" && mkdir "${dir}.reclaim" 2>/dev/null; then
+        ! lock_stale "$dir" || { mv "$dir" "${dir}.old.${my_pid}" && rm -rf "${dir}.old.${my_pid}"; } 2>/dev/null || true
         rmdir "${dir}.reclaim" 2>/dev/null || true
     fi
-    mkdir "$dir" 2>/dev/null
+    if mkdir "$dir" 2>/dev/null; then
+        printf '%s
+' "$my_pid" > "${dir}/pid" 2>/dev/null || true
+        return 0
+    fi
+    return 1
 }
 
 # Install the latest release, unless the installed binary came from the same archive.
@@ -161,9 +151,12 @@ update_binary() (
     asset="${BINARY_NAME}-${platform}.${ext}"
 
     mkdir -p "$RELEASES_DIR" || fail "Cannot create ${RELEASES_DIR}"
-    exec 9> "$LOCK_FILE" || fail "Cannot write to ${INSTALL_DIR}"
+    my_pid=$(sh -c 'echo $PPID')
+    have_lock=0
+    work_dir=""
+    trap 'rm -rf ${work_dir:+"$work_dir"}; if (( have_lock )) && [[ "$(cat "${LOCK_FILE}.d/pid" 2>/dev/null)" == "$my_pid" ]]; then rm -rf "${LOCK_FILE}.d" 2>/dev/null || true; fi' EXIT
     tries=0
-    until try_lock; do
+    until try_lock "$my_pid"; do
         # Only a first install has to wait for the other process
         if [[ -f "$INSTALLED_BINARY" ]]; then
             exit "$LOCKED"
@@ -171,8 +164,7 @@ update_binary() (
         (( ++tries < 120 )) || fail "Another process is still installing ${BINARY_NAME}"
         sleep 1
     done
-    work_dir=""
-    trap 'rm -rf ${work_dir:+"$work_dir"}; rmdir "${LOCK_FILE}.d" 2>/dev/null || true' EXIT
+    have_lock=1
     # Inside the install directory, so that every mv is an atomic rename
     work_dir=$(mktemp -d "${INSTALL_DIR}/.update.XXXXXX") || fail "Cannot write to ${INSTALL_DIR}"
 

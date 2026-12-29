@@ -404,17 +404,44 @@ jobs:
           assets="$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '.assets[] | "\(.name) \(.id)"')" \
             || die "Cannot list the files of $TAG"
           asset_id() { awk -v name="$1" '$1 == name { print $2 }' <<< "$assets"; }
-          # GitHub cannot replace several files in one step. checksums.txt comes last: until
-          # then a new archive does not match it, and axectl.sh refuses to install that archive.
           for file in release-files/*; do
             name="${file##*/}"
+            [ -n "$(asset_id "staged.$name")" ] || die "$name was not uploaded"
+          done
+
+          # Move the tag before swapping assets so a failed swap or a late re-run of an older
+          # commit can never compare as 'ahead' and downgrade the release. Re-running this same
+          # commit compares as 'identical' and completes promotion of all files.
+          gh api --silent --method PATCH "repos/$GH_REPO/git/refs/tags/$TAG" \
+            -f sha="$GITHUB_SHA" -F force=true
+
+          rename_asset() {
+            local id="$1" name="$2" attempt
+            for attempt in 1 2 3; do
+              if gh api --silent --method PATCH "repos/$GH_REPO/releases/assets/$id" -f name="$name"; then
+                return 0
+              fi
+              [ "$attempt" -lt 3 ] && sleep 1
+            done
+            return 1
+          }
+
+          # GitHub cannot replace several files in one step. Promote checksums.txt last: until
+          # then a new archive does not match it, and axectl.sh refuses to install that archive.
+          ordered=()
+          for file in release-files/*; do
+            name="${file##*/}"
+            [ "$name" = "checksums.txt" ] || ordered+=("$name")
+          done
+          [ -f "release-files/checksums.txt" ] && ordered+=("checksums.txt")
+
+          for name in "${ordered[@]}"; do
             old="$(asset_id "$name")"
             new="$(asset_id "staged.$name")"
-            [ -n "$new" ] || die "$name was not uploaded"
             if [ -n "$old" ]; then
               gh api --silent --method DELETE "repos/$GH_REPO/releases/assets/$old"
             fi
-            gh api --silent --method PATCH "repos/$GH_REPO/releases/assets/$new" -f name="$name"
+            rename_asset "$new" "$name" || die "Failed to promote $name"
           done
 
           gh release edit "$TAG" \
@@ -424,7 +451,6 @@ jobs:
             --notes-file release-notes.md
         fi
 
-        # GitHub ignores --target when the tag exists. The tag moves last, so that a failed
-        # run can be run again.
+        # On first release creation, ensure the tag points to GITHUB_SHA even if the tag pre-existed.
         gh api --silent --method PATCH "repos/$GH_REPO/git/refs/tags/$TAG" \
           -f sha="$GITHUB_SHA" -F force=true

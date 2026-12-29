@@ -172,11 +172,18 @@ fresh_install_dir; run; publish v5; make_check_due; run
 check "keeps only the installed build" eval '[[ "$(ls "$T/bin/.axectl.releases" | wc -l)" == 1 ]]'
 
 publish v6; make_check_due
-exec 8> "$T/bin/.axectl.lock"; flock 8; run 8>&-; exec 8>&-
+mkdir "$T/bin/.axectl.lock.d"; run
 check "runs the installed binary during another update" runs v5
 check "does not update during another update" not fetched checksums.txt
-run
+check "does not remove another process's lock" test -d "$T/bin/.axectl.lock.d"
+rmdir "$T/bin/.axectl.lock.d"; run
 check "updates once the other update has ended" runs v6
+
+# Deterministic release tag: ignores unrelated stable tags in /releases and honors AXECTL_VERSION
+echo '[{"tag_name": "v9.9.9"}, {"tag_name": "latest-master"}]' > "$WWW/releases"
+make_check_due; run
+check "follows latest-master even when other tags exist" runs v6
+check "does not call /releases API" not fetched releases
 
 TOOLS="$T/no-flock"
 publish v7; make_check_due; mkdir "$T/bin/.axectl.lock.d"; run
