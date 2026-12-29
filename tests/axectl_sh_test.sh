@@ -204,8 +204,17 @@ REPLACE_LOCK="$T/bin/.axectl.lock.d" run
 check "keeps a new lock that replaced the old one, without flock" test -d "$T/bin/.axectl.lock.d"
 check "does not update under the lock of another process, without flock" not fetched checksums.txt
 
+# An existing install recovers an abandoned .reclaim guard and stale lock in one invocation
+fresh_install_dir; run; runs v8
+publish v9; make_check_due
+mkdir -p "$T/bin/.axectl.lock.d" "$T/bin/.axectl.lock.d.reclaim"
+touch -d '1 hour ago' "$T/bin/.axectl.lock.d" "$T/bin/.axectl.lock.d.reclaim"
+run
+check "recovers stale lock and reclaim guard on an existing install" runs v9
+publish v8
+
 for round in 1 2 3; do
-    fresh_install_dir; mkdir -p "$T/bin/.axectl.lock.d" "$T/bin/.axectl.lock.d.reclaim"
+    rm -f "$T/overlaps"; fresh_install_dir; mkdir -p "$T/bin/.axectl.lock.d" "$T/bin/.axectl.lock.d.reclaim"
     touch -d '1 hour ago' "$T/bin/.axectl.lock.d" "$T/bin/.axectl.lock.d.reclaim"
     for i in 1 2 3 4 5 6; do
         (OVERLAPS="$T/overlaps" run; runs v8) & pids[i]=$!
