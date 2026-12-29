@@ -1,9 +1,31 @@
 # Audit: formal model against the Rust code
 
-The Rust code audited here is the fixed branch, commit `5a4a1d5`; line numbers refer to it. The
-first audit was made on `1950638`, before the fixes. No Rust file is changed on this branch.
+## Current branch status
 
-## Result
+The baseline audit below was written against historical commit `5a4a1d5`, before the v2 hardening
+commits on this branch. The defects identified as open in that baseline are now addressed on this
+branch:
+
+| # | Historical baseline (`5a4a1d5`) | Disposition on current branch |
+|---|---|---|
+| P2-1 | Fan fixed at 0% allowed | Fixed: manual fan speed requires `>= 20%`, and switching to manual mode (top-level or `fans[]`) requires an explicit speed. |
+| A1 | JSON posted to raw OTA endpoints | Fixed: firmware and AxeOS OTA endpoints are refused before any request is sent. |
+| A2 | mDNS daemon thread/socket leak | Fixed: discoveries share one managed mDNS daemon instead of leaking per call. |
+| A3 | Shared-name race, moved miners duplicated, address fallback to name | Fixed: ambiguous names fail closed, moved miners deduplicate by normalized serial number, live serial identity is checked before mutations, and addresses match addresses only. |
+| A4 | Non-atomic cache saves, version mismatch wipes cache, watch ends on bad cache | Fixed: atomic temp-file + rename under a lock file (`DeviceCache::update`), version mismatch fails closed, and `list --watch` keeps polling and alerting. |
+| A5 | mDNS failure overwrites known device type with `unknown` | Fixed: known cached device type is preserved and recovered types propagate into running monitors. |
+| L1 | Opposite lock order (`cache` vs `state`) | Fixed: `state` is always locked before `cache`. |
+| R1 | HTTP redirects followed on mutating requests | Fixed: HTTP client uses `Policy::none()`. |
+
+The sections below preserve the original `5a4a1d5` baseline audit and Lean 4 specification.
+
+---
+
+The Rust code audited in the baseline below is historical commit `5a4a1d5`; line numbers refer to
+it. The earlier audit was made on `1950638`. The formal model commits themselves did not modify
+Rust files; the v2 fixes that close A1–A5, L1, R1, and P2-1 follow in later commits on this branch.
+
+## Baseline result (`5a4a1d5`)
 
 - **P1-1, P1-2, P1-4, P1-5 and P1-6 are closed**, each by a theorem about the fixed code.
 - **P1-3 is closed for the limits the fix set**: shutdown temperature, fan target, fan percentages,
@@ -12,8 +34,8 @@ first audit was made on `1950638`, before the fixes. No Rust file is changed on 
 - **P2-5, P2-7, P2-8 and P2-10 are closed.**
 - **P2-1 is open and matters for heat.** With the fan fixed at 0 %, the firmware's own shutdown is
   the only protection left, and axectl never checks that it is set.
-- **Seven more defects are open in `5a4a1d5`**: A1 to A5, a deadlock (L1) and redirects (R1). None
-  is fixed in Rust. The model shows each one, and states what the next Rust version (v2) must do.
+- **Seven more defects are open in `5a4a1d5`**: A1 to A5, a deadlock (L1) and redirects (R1). At `5a4a1d5`, none
+  was fixed in Rust yet (see the current branch disposition table above). The model shows each one, and states what v2 must do.
 - Several of them limit results above. The monitor can stop polling (A2, L1), so P1-5 holds only
   while it runs. `list --watch` can end by itself (A4, A5). Redirects (R1) can carry a request past
   the selected devices.
@@ -23,7 +45,7 @@ action on overheating, no `--dry-run` and no rollback (`README.md:435` lists it 
 
 - **`Axectl.Rust`** models the code as it is. Its theorems are guarantees, or gaps marked **Gap**.
 - **`Axectl.Spec`** is a design: the missing parts, and the requirements for v2. Its theorems are
-  about that design. They say nothing about axectl today, and v2 is not written yet.
+  about that design. They model the v2 design target rather than proving Rust source equivalence directly.
 
 ## P1 findings
 

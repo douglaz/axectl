@@ -3,8 +3,9 @@
 Command-line tool to discover, monitor and control Bitaxe and NerdQAxe miners running AxeOS
 firmware. It is made for home fleets and for scripts.
 
-- **Settings are verified.** axectl reads every settings change back from the device and exits
-  non-zero unless every targeted device applied it.
+- **Settings are verified.** axectl reads reportable settings back from the device after a write
+  and exits non-zero unless every targeted device applied them (write-only secrets such as passwords
+  cannot be read back by the firmware).
 - **Dangerous values are refused** before anything is sent: voltage, frequency and temperature
   limits outside a safe range, a mistyped Bitcoin address, or a blank pool.
 - **Temperature and hashrate alerts** keep working when a device drops off the network and returns.
@@ -27,7 +28,8 @@ arguments. Use it in place of `axectl` in the commands below.
   they differ. It verifies each download before it unpacks it.
 - If the update server cannot be reached or a checksum does not match, it keeps running the
   installed version and tries again an hour later.
-- Set `AXECTL_INSTALL_DIR` to install somewhere else.
+- Set `AXECTL_INSTALL_DIR` to install somewhere else, or `AXECTL_VERSION` to pin a release tag
+  instead of following `latest-master`.
 
 **If your copy is from before December 2026, download it again.** Older copies never updated the
 installed binary and did not verify downloads. The script does not update itself.
@@ -62,7 +64,8 @@ axectl monitor --temp-alert 75 --hashrate-alert 10 # watch continuously, with al
 ```
 
 `discover` uses mDNS and a network scan. Give it a range with `--network 192.168.1.0/24`. Only
-private networks up to a /16 are scanned, never public addresses. Found
+private, loopback, link-local and shared (`100.64.0.0/10`) networks are scanned (IPv4 up to a /16,
+IPv6 up to 1,000 addresses), never public addresses (including cached ones). Found
 devices are kept in the cache directory of your platform, or in the one you set with `--cache-dir`:
 
 | Platform | Default directory |
@@ -122,7 +125,8 @@ every miner as its own worker.
 
 These limits are the same for every board, so an accepted value can still be too high for yours.
 `autofanspeed` 0 (manual control) needs a `fanspeed` in the same change.
-Set `fallbackStratumURL` to `""` to turn the fallback pool off.
+Set `fallbackStratumURL` to `""` to turn the fallback pool off on flat-pool firmware (NerdQAxe++
+and AxeOS before v2.15).
 
 Each device is reported as `updated`, `not applied (device ignored it)` or `error`.
 
