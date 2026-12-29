@@ -407,7 +407,11 @@ pub(crate) fn pool_connected_from(
 /// Share of rejected shares in percent, if any shares were submitted.
 pub fn reject_percent(accepted: u64, rejected: u64) -> Option<f64> {
     let total = accepted + rejected;
-    (total > 0).then(|| rejected as f64 * 100.0 / total as f64)
+    if total > 0 {
+        Some(rejected as f64 * 100.0 / total as f64)
+    } else {
+        None
+    }
 }
 
 /// `list` flags a device whose core voltage reads more than 5% below its setting.
