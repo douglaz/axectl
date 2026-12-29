@@ -70,6 +70,9 @@ pub struct BitaxeInfoResponse {
     pub fallback_pool_port: Option<u16>,
     #[serde(rename = "fallbackStratumUser", default)]
     pub fallback_pool_user: Option<String>,
+    /// AxeOS v2.15+ includes a `pools` array; older firmware (`<= v2.14`) omits it.
+    #[serde(default)]
+    pub pools: Option<serde_json::Value>,
 }
 
 impl BitaxeInfoResponse {
@@ -106,6 +109,7 @@ impl BitaxeInfoResponse {
                 self.stratum_connected,
                 None,
                 self.pool_connection_info.as_deref(),
+                self.pools.as_ref().is_some_and(serde_json::Value::is_array),
             ),
             using_fallback_pool: self.using_fallback,
             fallback_pool_url: self.fallback_pool_url.clone(),
