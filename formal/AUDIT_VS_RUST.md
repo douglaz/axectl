@@ -271,8 +271,8 @@ None of this is in the Rust code.
   chance of passing a checksum is not proved.
 - Numbers are exact, not `f64`. Lower-casing covers ASCII only. The model leaves out the NerdQAxe++
   v1.1 `stratum` object, text output, HTTP timing and hashrate alerts.
-- Redirects, descriptors and locks follow the source of the versions in `Cargo.lock`: reqwest 0.12.28,
-  tower-http 0.6.11, mdns-sd 0.17.2 and tokio 1.54.2.
+- Redirects, descriptors and locks follow the source of the versions in the audited `5a4a1d5` `Cargo.lock`:
+  reqwest 0.12.28, tower-http 0.6.11, mdns-sd 0.17.2 and tokio 1.54.2.
 - Firmware was not examined. Limits describe what axectl sends, not what a board then does.
 - Board limits in `Axectl.Spec` are parameters. The numbers in `exampleProfile` are made up.
 
@@ -294,5 +294,6 @@ which only imports, and `AxiomAudit`.
 
 `AxiomAudit.lean` looks at every declaration of the 18 model modules. It fails the build if one uses
 an axiom other than `propext`, `Classical.choice` or `Quot.sound`, if a theorem it lists by name is
-missing, or if this file cites a theorem that is not on that list. Lake does not notice a change to
+missing, if this file cites an existing theorem that is not on that list, or if a `Theorem` table
+column cites an unknown or misspelled theorem name. Lake does not notice a change to
 this file alone, so run `lake clean` before the build after editing it.

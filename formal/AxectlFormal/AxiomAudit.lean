@@ -165,6 +165,114 @@ def auditDoc : String := include_str "../AUDIT_VS_RUST.md"
 def cited (c : Name) : Bool :=
   (auditDoc.splitOn "`").any fun p => !p.isEmpty && (s!".{c}").endsWith s!".{p}"
 
+/-- Whether backticked token `tok` matches theorem name `c` by exact last name or namespace suffix. -/
+def citationMatches (tok : String) (c : Name) : Bool :=
+  !tok.isEmpty && (s!".{c}").endsWith s!".{tok}"
+
+/-- Whether `line` contains at least one unescaped `|` character. -/
+def hasUnescapedPipe (line : String) : Bool :=
+  let rec go : List Char → Bool
+    | [] => false
+    | '\\' :: '|' :: rest => go rest
+    | '|' :: _ => true
+    | _ :: rest => go rest
+  go line.toList
+
+/-- Split a GFM table row into trimmed cells, handling optional outer pipes and escaped `\|`. -/
+def splitTableRow (line : String) : List String :=
+  let rec go (cs : List Char) (cur : List Char) (acc : List String) : List String :=
+    match cs with
+    | [] => (String.ofList cur.reverse :: acc).reverse
+    | '\\' :: '|' :: rest => go rest ('|' :: cur) acc
+    | '|' :: rest => go rest [] (String.ofList cur.reverse :: acc)
+    | c :: rest => go rest (c :: cur) acc
+  let trimmed := line.trimAscii.toString
+  let raw := go trimmed.toList [] []
+  let raw := if raw.head? == some "" && trimmed.startsWith "|" then raw.drop 1 else raw
+  let raw := if raw.getLast? == some "" then raw.dropLast else raw
+  raw.map fun c => c.trimAscii.toString
+
+/-- Whether `cells` is a valid GFM table delimiter row (each cell matches `:?-+ :?`). -/
+def isDelimiterRow (cells : List String) : Bool :=
+  !cells.isEmpty && cells.all fun c =>
+    let cs := c.toList
+    !cs.isEmpty && cs.any (· == '-') && cs.all fun ch => ch == '-' || ch == ':' || ch == ' '
+
+/-- Extract all CommonMark code spans (single or multi-backtick) from a table cell. -/
+def extractCodeSpans (cell : String) : List String := Id.run do
+  let cs := cell.toList.toArray
+  let mut i := 0
+  let mut acc : Array String := #[]
+  while i < cs.size do
+    if cs[i]! == '`' then
+      let mut ticks := 0
+      while i + ticks < cs.size && cs[i + ticks]! == '`' do
+        ticks := ticks + 1
+      let contentStart := i + ticks
+      let mut j := contentStart
+      let mut found : Option Nat := none
+      while j < cs.size do
+        if cs[j]! == '`' then
+          let mut closeTicks := 0
+          while j + closeTicks < cs.size && cs[j + closeTicks]! == '`' do
+            closeTicks := closeTicks + 1
+          if closeTicks == ticks then
+            found := some j
+            break
+          j := j + closeTicks
+        else
+          j := j + 1
+      match found with
+      | some endIdx =>
+        let raw := String.ofList ((cs.extract contentStart endIdx).toList)
+        let tok := raw.trimAscii.toString
+        if !tok.isEmpty then
+          acc := acc.push tok
+        i := endIdx + ticks
+      | none =>
+        i := contentStart
+    else
+      i := i + 1
+  return acc.toList
+
+/-- Extract all code-span tokens inside every GFM table column whose header is `Theorem`. -/
+def citedTheoremTokens (doc : String) : List String := Id.run do
+  let lines := (doc.splitOn "\n").toArray
+  let mut i := 0
+  let mut inTable := false
+  let mut thmCols : List Nat := []
+  let mut acc : Array String := #[]
+  while i < lines.size do
+    let trimmed := lines[i]!.trimAscii.toString
+    if !inTable then
+      if i + 1 < lines.size then
+        let sepLine := lines[i + 1]!
+        if hasUnescapedPipe trimmed && hasUnescapedPipe sepLine then
+          let header := splitTableRow trimmed
+          let sep := splitTableRow sepLine
+          if header.length == sep.length && isDelimiterRow sep then
+            inTable := true
+            thmCols := (header.zipIdx.filter fun (h, _) => h == "Theorem").map Prod.snd
+            i := i + 2
+            continue
+      i := i + 1
+    else if trimmed.isEmpty || !hasUnescapedPipe trimmed then
+      inTable := false
+      thmCols := []
+      i := i + 1
+    else
+      let cells := splitTableRow trimmed
+      for col in thmCols do
+        if let some cell := cells[col]? then
+          for tok in extractCodeSpans cell do
+            acc := acc.push tok
+      i := i + 1
+  return acc.toList
+
+-- Compile-time checks for GFM tables (pipe-less, escaped pipes, multiple Theorem cols, double backticks).
+#guard citedTheoremTokens "Prop | Theorem\n---|---\nA \\| B | `foo`, ``bar``" == ["foo", "bar"]
+#guard citedTheoremTokens "| Desc | Theorem | Theorem |\n|---|---|---|\n| x \\| y | `baz` | `` qux `` |" == ["baz", "qux"]
+
 /-- Lemmas Lean generates for each type. They are checked, but not listed. -/
 def generated (env : Environment) (c : Name) : Bool :=
   c.isInternalDetail || env.isProjectionFn c ||
@@ -197,6 +305,9 @@ elab "#audit_axioms" : command => do
         lines := lines.push s!"{c}: {axs.toList}"
         if cited c && !requiredTheorems.contains c then
           bad := bad.push s!"AUDIT_VS_RUST.md cites {c}, which is not in requiredTheorems"
+  for tok in citedTheoremTokens auditDoc do
+    unless requiredTheorems.any (citationMatches tok) do
+      bad := bad.push s!"AUDIT_VS_RUST.md cites unknown theorem `{tok}` in a Theorem column"
   unless bad.isEmpty do
     throwError "axiom audit failed:\n{"\n".intercalate bad.toList}"
   logInfo s!"axiom audit passed: {audited.size} modules, {total} declarations, {
