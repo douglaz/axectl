@@ -382,6 +382,19 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
         // Update alert count
         alert_count += alerts.len();
 
+        // Add the stats to the cache file before printing, so a caller reading watch output
+        // does not race with our cache write, while keeping what other processes saved in between.
+        if args.watch
+            && !args.no_stats
+            && let Err(e) = DeviceCache::update(cache_path, |cache| {
+                for (device, stats) in devices.iter().zip(&device_stats) {
+                    cache.record_poll(&device.ip_address, stats.as_ref());
+                }
+            })
+        {
+            tracing::warn!("Failed to save cache: {e:#}");
+        }
+
         // Output results
         match args.format {
             OutputFormat::Json => {
@@ -782,17 +795,6 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
 
         if !args.watch {
             break;
-        }
-
-        // Add the stats to the cache file, which another process may have changed in between.
-        if !args.no_stats
-            && let Err(e) = DeviceCache::update(cache_path, |cache| {
-                for (device, stats) in devices.iter().zip(&device_stats) {
-                    cache.record_poll(&device.ip_address, stats.as_ref());
-                }
-            })
-        {
-            tracing::warn!("Failed to save cache: {e:#}");
         }
 
         if !matches!(args.format, OutputFormat::Json) {
