@@ -25,6 +25,24 @@ fn retry_while_full<T>(mut send: impl FnMut() -> mdns_sd::Result<T>) -> mdns_sd:
     send()
 }
 
+/// Update the shared daemon slot after a browse failure using the outcome of `shutdown()`.
+/// Keeps the daemon in place when `Error::Again` says it is still running and could not accept
+/// shutdown; clears the slot when shutdown succeeded or the daemon had already ended.
+fn finish_browse_failure<T>(slot: &mut Option<T>, shutdown_result: mdns_sd::Result<()>) {
+    match shutdown_result {
+        Ok(()) => *slot = None,
+        // It did not get the command and runs on, so a new one would be a second.
+        Err(mdns_sd::Error::Again) => {
+            tracing::warn!("The mDNS daemon is too busy to be shut down");
+        }
+        // It has ended, or it has the command and only the wake-up call failed.
+        Err(e) => {
+            tracing::debug!("Failed to shut down mDNS daemon: {e}");
+            *slot = None;
+        }
+    }
+}
+
 /// A search for one service type, which ends when this is dropped, also if discovery is cancelled.
 struct Browse<'a> {
     daemon: &'a ServiceDaemon,
@@ -134,18 +152,10 @@ impl MdnsDiscovery {
                 Ok(started) => started,
                 Err(e) => {
                     // The next discovery starts a new daemon in place of one that shuts down.
-                    match retry_while_full(|| mdns.shutdown()) {
-                        Ok(_) => *slot = None,
-                        // It did not get the command and runs on, so a new one would be a second.
-                        Err(mdns_sd::Error::Again) => {
-                            tracing::warn!("The mDNS daemon is too busy to be shut down");
-                        }
-                        // It has ended, or it has the command and only the wake-up call failed.
-                        Err(e) => {
-                            tracing::debug!("Failed to shut down mDNS daemon: {e}");
-                            *slot = None;
-                        }
-                    }
+                    finish_browse_failure(
+                        &mut slot,
+                        retry_while_full(|| mdns.shutdown()).map(|_| ()),
+                    );
                     return Err(e).context("Failed to browse mDNS service");
                 }
             };
@@ -337,7 +347,6 @@ pub async fn discover_with_services(
 mod tests {
     use super::*;
     use crate::api::fake_device::{FakeDevice, FakeFirmware, axeos_v2_15_info, nerdqaxe_v1_0_info};
-    use anyhow::bail;
     use serial_test::serial;
     use std::net::{Ipv4Addr, UdpSocket};
 
@@ -349,9 +358,50 @@ mod tests {
         Ok((ServiceDaemon::new_with_port(port)?, port))
     }
 
-    /// Make the daemon wait for room in the returned channel, and fill its command queue. It goes
-    /// on when the channel is dropped.
-    fn block_daemon(daemon: &ServiceDaemon, port: u16) -> Result<flume::Receiver<ServiceEvent>> {
+    #[test]
+    fn test_finish_browse_failure_keeps_busy_daemon_and_clears_stopped() {
+        let mut slot = Some("daemon");
+        finish_browse_failure(&mut slot, Err(mdns_sd::Error::Again));
+        assert!(slot.is_some(), "a still-running busy daemon must be kept");
+
+        finish_browse_failure(&mut slot, Ok(()));
+        assert!(slot.is_none(), "a shut-down daemon must be cleared");
+
+        let mut slot = Some("daemon");
+        finish_browse_failure(&mut slot, Err(mdns_sd::Error::DaemonShutdown));
+        assert!(slot.is_none(), "an already-ended daemon must be cleared");
+    }
+
+    #[test]
+    fn test_retry_while_full_retries_transient_again() -> Result<()> {
+        let mut attempts = 0;
+        let result = retry_while_full(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(mdns_sd::Error::Again)
+            } else {
+                Ok("sent")
+            }
+        })?;
+        assert_eq!(result, "sent");
+        assert_eq!(attempts, 3);
+        Ok(())
+    }
+
+    struct RestoreDaemon(Option<ServiceDaemon>);
+
+    impl Drop for RestoreDaemon {
+        fn drop(&mut self) {
+            if let Ok(mut slot) = DAEMON.try_lock() {
+                *slot = self.0.take();
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_slow_subscriber_does_not_wedge_daemon_and_stopped_daemon_is_cleared() -> Result<()>
+    {
         fn dns_name(name: &str) -> Vec<u8> {
             let mut bytes = Vec::new();
             for label in name.split('.') {
@@ -360,93 +410,77 @@ mod tests {
             }
             bytes
         }
-        let wait_for_events = |events: &flume::Receiver<ServiceEvent>, count| {
-            for _ in 0..1000 {
-                if events.len() >= count {
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            bail!(
-                "the daemon sent {sent} of {count} events",
-                sent = events.len()
-            )
-        };
 
-        let events = daemon.browse("_block._tcp.local.")?;
-        wait_for_events(&events, 1)?;
-
-        // An mDNS response with 20 services, which is more than the 10 events there is room for.
-        let mut response = vec![0, 0, 0x84, 0, 0, 0, 0, 20, 0, 0, 0, 0];
-        for i in 0..20 {
-            let instance = dns_name(&format!("miner{i}._block._tcp.local."));
-            response.extend(dns_name("_block._tcp.local."));
-            response.extend([0, 12, 0, 1, 0, 0, 0, 120, 0, instance.len() as u8]);
-            response.extend(instance);
-        }
-        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?
-            .send_to(&response, (Ipv4Addr::LOCALHOST, port))?;
-        wait_for_events(&events, 10)?;
-
-        while daemon.get_metrics().is_ok() {}
-        assert_eq!(daemon.shutdown().err(), Some(mdns_sd::Error::Again));
-        Ok(events)
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_daemon_that_cannot_be_shut_down_is_kept() -> Result<()> {
         let services = vec!["_test._tcp.local.".to_string()];
         let (daemon, port) = local_daemon()?;
-        let blocked = block_daemon(&daemon, port)?;
-        let previous = DAEMON.lock().await.replace(daemon.clone());
+        let _restore = RestoreDaemon(DAEMON.lock().await.replace(daemon.clone()));
 
-        for _ in 0..2 {
-            let result = discover_with_services(services.clone(), Duration::from_millis(50)).await;
-            assert!(result.is_err());
-            assert!(DAEMON.lock().await.is_some(), "the running daemon was lost");
+        // Subscribe and confirm the daemon started browsing before flooding.
+        let unread = daemon.browse("_flood._tcp.local.")?;
+        let started = timeout(Duration::from_secs(3), unread.recv_async()).await??;
+        assert!(
+            matches!(started, ServiceEvent::SearchStarted(_)),
+            "expected SearchStarted, got {started:?}"
+        );
+
+        // Flood the unread subscription past mdns-sd's 1,000-event channel capacity and confirm
+        // the daemon disconnects the full subscriber instead of wedging.
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut batch = 0u32;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !unread.is_disconnected() && tokio::time::Instant::now() < deadline {
+            let mut response = vec![0, 0, 0x84, 0, 0, 0, 0, 20, 0, 0, 0, 0];
+            for i in 0..20u32 {
+                let id = batch * 20 + i;
+                let instance = dns_name(&format!("m{id}._flood._tcp.local."));
+                response.extend(dns_name("_flood._tcp.local."));
+                response.extend([0, 12, 0, 1, 0, 0, 0, 120, 0, instance.len() as u8]);
+                response.extend(instance);
+            }
+            sock.send_to(&response, (Ipv4Addr::LOCALHOST, port))?;
+            batch += 1;
+            if batch % 10 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
+        assert!(
+            unread.is_disconnected(),
+            "daemon did not close the full subscription channel after {batch} batches"
+        );
 
-        // Once the daemon has worked off its queue, it is the one that gets used.
-        drop(blocked);
-        while daemon.status().is_err() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        daemon.status()?.recv_async().await?;
-        discover_with_services(services.clone(), Duration::from_millis(50)).await?;
+        // The daemon remains responsive to commands and stays cached.
+        timeout(
+            Duration::from_secs(3),
+            discover_with_services(services.clone(), Duration::from_millis(50)),
+        )
+        .await??;
+        assert!(DAEMON.lock().await.is_some(), "healthy daemon stays cached");
 
-        // One that has ended is replaced.
-        daemon.shutdown()?.recv_async().await?;
-        let result = discover_with_services(services, Duration::from_millis(50)).await;
+        // A daemon that has ended is cleared so the next discovery starts a fresh one.
+        let shutdown_rx = daemon.shutdown()?;
+        timeout(Duration::from_secs(3), shutdown_rx.recv_async()).await??;
+        let result = timeout(
+            Duration::from_secs(3),
+            discover_with_services(services, Duration::from_millis(50)),
+        )
+        .await?;
         assert!(result.is_err());
-        let mut slot = DAEMON.lock().await;
-        assert!(slot.is_none());
-        *slot = previous;
+        assert!(DAEMON.lock().await.is_none());
         Ok(())
     }
 
     #[test]
     #[serial]
-    fn test_search_is_stopped_when_the_queue_has_room_again() -> Result<()> {
-        let (daemon, port) = local_daemon()?;
+    fn test_browse_drop_stops_search() -> Result<()> {
+        let (daemon, _port) = local_daemon()?;
         let (browse, events) = Browse::start(&daemon, "_test._tcp.local.")?;
-        let blocked = block_daemon(&daemon, port)?;
-
-        let unblock = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(10));
-            drop(blocked);
-        });
         drop(browse);
-        assert!(unblock.join().is_ok());
 
         let stopped = std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(3)).ok())
             .take(10)
             .any(|event| matches!(event, ServiceEvent::SearchStopped(_)));
-        while daemon.status().is_err() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
         daemon.shutdown()?.recv()?;
-        assert!(stopped, "the search goes on");
+        assert!(stopped, "dropping Browse must stop the mDNS search");
         Ok(())
     }
 

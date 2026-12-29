@@ -375,13 +375,17 @@ where
 }
 
 /// Whether a pool is connected, from whichever field the firmware reports:
-/// `isStratumConnected` (NerdQAxe++ v1.0), `stratum.pools[].connected` (NerdQAxe++ v1.1) or
-/// AxeOS `poolConnectionInfo`, which holds "IPv4"/"IPv6" (plus a TLS suffix) while connected
-/// and "Not Connected" or an error text ("SV2: Pool unreachable", "Connection failed") otherwise.
+/// `isStratumConnected` (NerdQAxe++ v1.0), `stratum.pools[].connected` (NerdQAxe++ v1.1), or
+/// AxeOS `poolConnectionInfo`. On AxeOS v2.15+ (which reports a `pools` array),
+/// `poolConnectionInfo` holds "IPv4"/"IPv6" (plus a TLS suffix) while connected and is
+/// overwritten with "Not Connected" or an error text on failure. On older AxeOS (`<= v2.14`,
+/// without a `pools` array), "IPv4"/"IPv6" is never cleared after disconnect, so only explicit
+/// error texts or "Not Connected" report disconnected and "IPv4"/"IPv6" stays unknown (`None`).
 pub(crate) fn pool_connected_from(
     is_stratum_connected: Option<bool>,
     stratum: Option<&Value>,
     pool_connection_info: Option<&str>,
+    has_pools_array: bool,
 ) -> Option<bool> {
     if is_stratum_connected.is_some() {
         return is_stratum_connected;
@@ -398,7 +402,13 @@ pub(crate) fn pool_connected_from(
         );
     }
     match pool_connection_info {
-        Some(text) if text.starts_with("IPv4") || text.starts_with("IPv6") => Some(true),
+        Some(text) if text.starts_with("IPv4") || text.starts_with("IPv6") => {
+            if has_pools_array {
+                Some(true)
+            } else {
+                None
+            }
+        }
         Some(text) if !text.is_empty() => Some(false),
         _ => None,
     }
@@ -1073,6 +1083,37 @@ mod tests {
         disconnected["poolConnectionInfo"] = serde_json::json!("IPv6 (TLS)");
         let info = DeviceResponse::from_json(&disconnected.to_string())?.to_unified_info();
         assert_eq!(info.pool_connected, Some(true));
+
+        // AxeOS <= v2.14 (without a `pools` array) never clears "IPv4"/"IPv6" on disconnect,
+        // so those texts must be treated as unknown while explicit error texts stay disconnected.
+        let mut axeos_v2_14 = crate::api::fake_device::axeos_v2_15_info();
+        if let Some(fields) = axeos_v2_14.as_object_mut() {
+            fields.remove("pools");
+        }
+        axeos_v2_14["version"] = serde_json::json!("v2.14.0");
+        for text in ["IPv4", "IPv6 (TLS)", ""] {
+            axeos_v2_14["poolConnectionInfo"] = serde_json::json!(text);
+            let info = DeviceResponse::from_json(&axeos_v2_14.to_string())?.to_unified_info();
+            assert_eq!(info.pool_connected, None, "v2.14 {text}");
+        }
+        for text in ["Not Connected", "Connection failed"] {
+            axeos_v2_14["poolConnectionInfo"] = serde_json::json!(text);
+            let info = DeviceResponse::from_json(&axeos_v2_14.to_string())?.to_unified_info();
+            assert_eq!(info.pool_connected, Some(false), "v2.14 {text}");
+        }
+        for bad_pools in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!("pools"),
+        ] {
+            axeos_v2_14["pools"] = bad_pools.clone();
+            axeos_v2_14["poolConnectionInfo"] = serde_json::json!("IPv4");
+            let info = DeviceResponse::from_json(&axeos_v2_14.to_string())?.to_unified_info();
+            assert_eq!(
+                info.pool_connected, None,
+                "non-array pools ({bad_pools}) fails closed"
+            );
+        }
 
         // NerdQAxe++ v1.1 reports pool state per pool under "stratum"
         let mut v1_1 = crate::api::fake_device::nerdqaxe_v1_0_info();

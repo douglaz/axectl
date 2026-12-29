@@ -107,6 +107,7 @@ impl NerdQaxeInfoResponse {
                 self.stratum_connected,
                 self.stratum.as_ref(),
                 None,
+                false,
             ),
             using_fallback_pool: self.using_fallback,
             fallback_pool_url: self.fallback_pool_url.clone(),
