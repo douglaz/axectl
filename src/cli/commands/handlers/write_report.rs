@@ -49,8 +49,13 @@ impl DeviceWrite {
 
     /// A requested target that no write was sent to.
     pub fn not_written(ip: &str, reason: &str) -> Self {
+        Self::device_error(ip, ip, reason)
+    }
+
+    /// A known device that failed before a request could be sent.
+    pub fn device_error(name: &str, ip: &str, reason: &str) -> Self {
         Self {
-            name: ip.to_string(),
+            name: name.to_string(),
             ip: ip.to_string(),
             outcome: WriteOutcome::error(reason),
             restarted: None,

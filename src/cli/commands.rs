@@ -112,11 +112,11 @@ pub enum Commands {
         device_type: Option<DeviceFilterArg>,
 
         /// Alert on high temperature (celsius, only with --watch)
-        #[arg(long)]
+        #[arg(long, value_parser = parse_positive_finite)]
         temp_alert: Option<f64>,
 
         /// Alert on hashrate drop (percentage, only with --watch)
-        #[arg(long)]
+        #[arg(long, value_parser = parse_positive_finite)]
         hashrate_alert: Option<f64>,
 
         /// Show per-type summaries
@@ -141,11 +141,11 @@ pub enum Commands {
         interval: u64,
 
         /// Alert on high temperature (celsius)
-        #[arg(long)]
+        #[arg(long, value_parser = parse_positive_finite)]
         temp_alert: Option<f64>,
 
         /// Alert on low hashrate (percentage drop)
-        #[arg(long)]
+        #[arg(long, value_parser = parse_positive_finite)]
         hashrate_alert: Option<f64>,
 
         /// Monitor only devices of a specific type
@@ -247,7 +247,7 @@ pub enum BulkAction {
         #[arg(long = "ip-address", value_name = "IP")]
         ip_addresses: Vec<String>,
         /// Target all devices
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["device_types", "ip_addresses"])]
         all: bool,
         /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
@@ -265,7 +265,7 @@ pub enum BulkAction {
         #[arg(long = "ip-address", value_name = "IP")]
         ip_addresses: Vec<String>,
         /// Target all devices
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["device_types", "ip_addresses"])]
         all: bool,
         /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
@@ -287,7 +287,7 @@ pub enum BulkAction {
         #[arg(long = "ip-address", value_name = "IP")]
         ip_addresses: Vec<String>,
         /// Target all devices
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["device_types", "ip_addresses"])]
         all: bool,
         /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
@@ -307,7 +307,7 @@ pub enum BulkAction {
         #[arg(long = "ip-address", value_name = "IP")]
         ip_addresses: Vec<String>,
         /// Target all devices
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["device_types", "ip_addresses"])]
         all: bool,
     },
 
@@ -322,7 +322,7 @@ pub enum BulkAction {
         #[arg(long = "ip-address", value_name = "IP")]
         ip_addresses: Vec<String>,
         /// Target all devices
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["device_types", "ip_addresses"])]
         all: bool,
         /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
@@ -343,7 +343,7 @@ pub enum BulkAction {
         #[arg(long = "ip-address", value_name = "IP")]
         ip_addresses: Vec<String>,
         /// Target all devices
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["device_types", "ip_addresses"])]
         all: bool,
         /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
@@ -362,7 +362,7 @@ pub enum BulkAction {
         #[arg(long = "ip-address", value_name = "IP")]
         ip_addresses: Vec<String>,
         /// Target all devices
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["device_types", "ip_addresses"])]
         all: bool,
     },
 
@@ -377,7 +377,7 @@ pub enum BulkAction {
         #[arg(long = "ip-address", value_name = "IP")]
         ip_addresses: Vec<String>,
         /// Target all devices
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["device_types", "ip_addresses"])]
         all: bool,
         /// Skip confirmation prompt (required with --format json)
         #[arg(long)]
@@ -513,3 +513,13 @@ impl Cli {
 }
 
 pub mod handlers;
+
+fn parse_positive_finite(s: &str) -> Result<f64, String> {
+    let v: f64 = s
+        .parse()
+        .map_err(|_| format!("'{s}' is not a valid number"))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!("must be a finite number greater than 0, got '{s}'"));
+    }
+    Ok(v)
+}
