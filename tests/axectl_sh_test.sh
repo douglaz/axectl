@@ -12,10 +12,12 @@ mkdir "$T/stubs" "$T/www"
 # Like curl: without -f, a missing file is a 404 page and exit code 0.
 cat > "$T/stubs/curl" <<'STUB'
 #!/usr/bin/env bash
-fail=0 out=/dev/stdout url= limit=
+fail=0 out=/dev/stdout url= limit= proto= tls12=0
 while (( $# )); do
     case "$1" in
         -o) out="$2"; shift ;;
+        --proto) proto="$2"; shift ;;
+        --tlsv1.2) tls12=1 ;;
         --connect-timeout) shift ;;
         --max-time) limit="$2"; shift ;;
         -*) [[ "$1" != *f* ]] || fail=1 ;;
@@ -32,6 +34,7 @@ if [[ -n "${OVERLAPS:-}" && "$url" == */checksums.txt ]]; then
     rmdir "$OVERLAPS.busy" 2>/dev/null
 fi
 [[ "$limit" =~ ^[1-9][0-9]*$ ]] || echo "no time limit" >> "$LOG"
+[[ "$proto" == "=https" && "$tls12" == 1 ]] || echo "weak transport" >> "$LOG"
 if [[ -f "$file" ]]; then
     cat "$file" > "$out"
 elif (( fail )); then
@@ -115,7 +118,9 @@ not() { ! "$@"; }
 
 publish v1; fresh_install_dir; run
 check "installs a first binary" runs v1
+check "downloaded the release archive" fetched "$ASSET"
 check "gives every download a time limit" not fetched "no time limit"
+check "enforces https and tls 1.2 on every download" not fetched "weak transport"
 make_check_due; run
 check "keeps running an unchanged build" runs v1
 check "does not download an unchanged build again" not fetched "$ASSET"
@@ -240,6 +245,39 @@ TOOLS=
 fresh_install_dir; mkdir "$T/bin"; mv "$T/wrapper/axectl.sh" "$T/bin/axectl"
 ln -s "$T/bin/axectl" "$T/wrapper/axectl.sh"; run
 check "refuses to replace itself" says "over the wrapper script"
+
+# Optional build provenance attestation verification via AXECTL_VERIFY_ATTESTATION=1
+cat > "$T/stubs/gh" <<'GHSTUB'
+#!/usr/bin/env bash
+echo "gh $*" >> "$LOG"
+[[ "${GH_ATTEST_FAIL:-0}" == "0" ]]
+GHSTUB
+chmod +x "$T/stubs/gh"
+fresh_install_dir
+GH_ATTEST_FAIL=1 AXECTL_VERIFY_ATTESTATION=1 run
+check "refuses install when attestation verification fails" refuses
+fresh_install_dir
+GH_ATTEST_FAIL=0 AXECTL_VERIFY_ATTESTATION=1 run
+check "installs when attestation verification succeeds" runs v8
+check "pins release-binaries.yml signer workflow for latest-master" grep -q -- "--signer-workflow douglaz/axectl/.github/workflows/release-binaries.yml" "$LOG"
+fresh_install_dir
+GH_ATTEST_FAIL=0 AXECTL_VERSION=v1.0.0 AXECTL_VERIFY_ATTESTATION=1 run
+check "pins release.yml signer workflow for tagged versions" grep -q -- "--signer-workflow douglaz/axectl/.github/workflows/release.yml" "$LOG"
+# Interrupted unverified install leaves the cached release dir without .attested:
+# opt-in verification must not activate it without verifying provenance first.
+fresh_install_dir; run; runs v8
+digest=$(cut -d ' ' -f 1 "$WWW/checksums.txt")
+rm -f "$T/bin/axectl" "$T/bin/.axectl.releases/$digest/.attested"
+GH_ATTEST_FAIL=1 AXECTL_VERIFY_ATTESTATION=1 run
+check "refuses to activate an unattested cached release" refuses
+GH_ATTEST_FAIL=0 AXECTL_VERIFY_ATTESTATION=1 run
+check "verifies and activates previously unattested cached release" runs v8
+check "stamps .attested marker with signer workflow" grep -qxF "douglaz/axectl/.github/workflows/release-binaries.yml" "$T/bin/.axectl.releases/$digest/.attested"
+# Switching to a tagged channel with the same cached digest must still verify release.yml
+rm -f "$T/bin/axectl"
+GH_ATTEST_FAIL=1 AXECTL_VERSION=v1.0.0 AXECTL_VERIFY_ATTESTATION=1 run
+check "rejects cached attestation from a different signer workflow" refuses
+rm -f "$T/stubs/gh"
 
 (( failures == 0 )) || { echo "$failures check(s) failed"; exit 1; }
 echo "All axectl.sh checks passed"

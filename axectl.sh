@@ -33,7 +33,7 @@ fail() {
 # fetch MAX_SECONDS CURL_ARGS...
 # -f: the body of an HTTP error page must never pass for a download
 fetch() {
-    curl -fsSL --connect-timeout 10 --max-time "$@"
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time "$@"
 }
 
 sha256_of() {
@@ -255,32 +255,65 @@ update_binary() (
 
     release_dir="${RELEASES_DIR}/${expected}"
     release_binary="${release_dir}/${BINARY_NAME}"
+    verify_attest="${AXECTL_VERIFY_ATTESTATION:-0}"
+    if [[ "$version" == "latest-master" ]]; then
+        signer_workflow="${REPO}/.github/workflows/release-binaries.yml"
+    else
+        signer_workflow="${REPO}/.github/workflows/release.yml"
+    fi
+    needs_attest=0
+    if [[ "$verify_attest" == "1" ]] \
+        && ! grep -qxF "$signer_workflow" "${release_dir}/.attested" 2>/dev/null; then
+        needs_attest=1
+    fi
     # cmp: Git Bash on Windows makes a copy instead of a symlink
-    if [[ "$INSTALLED_BINARY" -ef "$release_binary" ]] \
-        || cmp -s "$INSTALLED_BINARY" "$release_binary" 2>/dev/null; then
+    if (( ! needs_attest )) && { [[ "$INSTALLED_BINARY" -ef "$release_binary" ]] \
+        || cmp -s "$INSTALLED_BINARY" "$release_binary" 2>/dev/null; }; then
         exit 0
     fi
 
-    if [[ ! -f "$release_binary" ]]; then
+    if [[ ! -f "$release_binary" ]] || (( needs_attest )); then
         echo "Downloading ${BINARY_NAME} ${version} for ${platform}..." >&2
         fetch 60 -o "${work_dir}/${asset}" "${base_url}/${asset}" || fail "Failed to download ${asset}"
         actual=$(sha256_of "${work_dir}/${asset}") || fail "Cannot compute the SHA-256 checksum of ${asset}"
         [[ "$actual" == "$expected" ]] \
             || fail "Checksum mismatch for ${asset}: expected ${expected}, got ${actual}. It was not installed."
-
-        if [[ "$ext" == "zip" ]]; then
-            unzip -q "${work_dir}/${asset}" -d "$work_dir" || fail "Cannot extract ${asset}"
-        else
-            tar -xzf "${work_dir}/${asset}" -C "$work_dir" || fail "Cannot extract ${asset}"
+        if [[ "$verify_attest" == "1" ]]; then
+            command -v gh >/dev/null 2>&1 \
+                || fail "AXECTL_VERIFY_ATTESTATION=1 requires GitHub CLI (gh) on PATH"
+            gh attestation verify "${work_dir}/${asset}" \
+                --repo "$REPO" \
+                --signer-workflow "$signer_workflow" >/dev/null \
+                || fail "Build provenance attestation verification failed for ${asset}. It was not installed."
         fi
 
-        # The archive holds one platform directory (e.g. linux-x86_64/)
-        new_binary="${work_dir}/${platform}/${BINARY_NAME}${exe}"
-        [[ -f "$new_binary" ]] || fail "Binary not found in ${asset}"
-        chmod +x "$new_binary" || fail "Cannot make ${BINARY_NAME} executable"
-        mkdir "${work_dir}/release" && mv "$new_binary" "${work_dir}/release/${BINARY_NAME}" \
-            && rm -rf "${release_dir:?}" && mv "${work_dir}/release" "$release_dir" \
-            || fail "Cannot install to ${release_dir}"
+        if [[ ! -f "$release_binary" ]]; then
+            if [[ "$ext" == "zip" ]]; then
+                unzip -q "${work_dir}/${asset}" -d "$work_dir" || fail "Cannot extract ${asset}"
+            else
+                tar -xzf "${work_dir}/${asset}" -C "$work_dir" || fail "Cannot extract ${asset}"
+            fi
+
+            # The archive holds one platform directory (e.g. linux-x86_64/)
+            new_binary="${work_dir}/${platform}/${BINARY_NAME}${exe}"
+            [[ -f "$new_binary" ]] || fail "Binary not found in ${asset}"
+            chmod +x "$new_binary" || fail "Cannot make ${BINARY_NAME} executable"
+            mkdir "${work_dir}/release" && mv "$new_binary" "${work_dir}/release/${BINARY_NAME}" \
+                || fail "Cannot stage ${release_dir}"
+            if [[ "$verify_attest" == "1" ]]; then
+                printf '%s\n' "$signer_workflow" > "${work_dir}/release/.attested" \
+                    || fail "Cannot mark attested release"
+            fi
+            rm -rf "${release_dir:?}" && mv "${work_dir}/release" "$release_dir" \
+                || fail "Cannot install to ${release_dir}"
+        elif [[ "$verify_attest" == "1" ]]; then
+            # Binary with matching digest is already staged/active; record this signer workflow
+            # atomically without deleting $release_dir so an active symlink never dangles.
+            { cat "${release_dir}/.attested" 2>/dev/null || true; printf '%s\n' "$signer_workflow"; } \
+                > "${work_dir}/.attested" \
+                && mv -f "${work_dir}/.attested" "${release_dir}/.attested" \
+                || fail "Cannot mark attested release"
+        fi
     fi
 
     # The only step that changes what is installed
