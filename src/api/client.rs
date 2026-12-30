@@ -282,6 +282,7 @@ impl AxeOsClient {
 
         // Some values (the fan percentage in use) settle a moment after the write.
         let mut checks = Vec::new();
+        let mut last_after = serde_json::Value::Null;
         for attempt in 1..=REQUEST_ATTEMPTS {
             let after = match self.get_info_json_retrying().await {
                 Ok(info) => info,
@@ -292,11 +293,74 @@ impl AxeOsClient {
                 }
             };
             checks = update.check_against(current, &after);
+            last_after = after;
             let pending = checks.iter().any(|c| c.result == FieldResult::NotApplied);
             if !pending || attempt == REQUEST_ATTEMPTS {
                 break;
             }
             tokio::time::sleep(self.retry_delay).await;
+        }
+
+        // If switching into manual fan mode applied while the requested manual fan speed did not
+        // apply, re-verify identity, restore the previous numeric autofanspeed (preserving auto 1
+        // and NerdQAxe++ PID mode 2), and confirm restoration via read-back.
+        let switched_to_manual = update
+            .values()
+            .get("autofanspeed")
+            .is_some_and(|v| v == &serde_json::json!(0) || v == &serde_json::json!(false));
+        let auto_applied = checks
+            .iter()
+            .any(|c| c.key == "autofanspeed" && c.result == FieldResult::Applied && c.changed);
+        let fan_not_applied = checks.iter().any(|c| {
+            matches!(c.key.as_str(), "fanspeed" | "manualFanSpeed")
+                && c.result == FieldResult::NotApplied
+        });
+        let prev_auto_num = current.get("autofanspeed").and_then(|v| match v {
+            serde_json::Value::Bool(b) => Some(u64::from(*b)),
+            serde_json::Value::Number(n) => n.as_u64(),
+            _ => None,
+        });
+        if switched_to_manual
+            && auto_applied
+            && fan_not_applied
+            && let Some(prev_auto) = prev_auto_num
+        {
+            let note = match self.verify_identity(&last_after) {
+                Err(e) => {
+                    format!("manual fan speed did not apply; skipped autofanspeed rollback: {e:#}")
+                }
+                Ok(()) => {
+                    let rollback = serde_json::json!({ "autofanspeed": prev_auto });
+                    match self.patch_settings(&rollback).await {
+                        Ok(()) => match self.get_info_json_retrying().await {
+                            Ok(verified) => {
+                                let restored = self.verify_identity(&verified).is_ok()
+                                    && verified.get("autofanspeed").and_then(|v| match v {
+                                        serde_json::Value::Bool(b) => Some(u64::from(*b)),
+                                        serde_json::Value::Number(n) => n.as_u64(),
+                                        _ => None,
+                                    }) == Some(prev_auto);
+                                if restored {
+                                    "rolled back to previous autofanspeed (verified by read-back) because manual fan speed did not apply"
+                                        .to_string()
+                                } else {
+                                    "manual fan speed did not apply; attempted rollback to previous autofanspeed, but read-back did not confirm it"
+                                        .to_string()
+                                }
+                            }
+                            Err(e) => format!(
+                                "manual fan speed did not apply; sent autofanspeed rollback, but read-back failed: {e:#}"
+                            ),
+                        },
+                        Err(e) => format!(
+                            "manual fan speed did not apply and restoring previous autofanspeed failed: {e:#}"
+                        ),
+                    }
+                }
+            };
+            if let Some(auto_check) = checks.iter_mut().find(|c| c.key == "autofanspeed") {
+                auto_check.note = Some(note);
+            }
         }
 
         WriteOutcome::from_checks(checks, update.boot_only_keys())
@@ -695,6 +759,233 @@ mod tests {
         assert!(client.update_firmware("http://x/esp.bin").await.is_err());
         assert!(client.update_axeos("http://x/www.bin").await.is_err());
         any.assert_async().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_partial_manual_fan_write_rolls_back_and_verifies_readback() -> Result<()> {
+        // 1. NerdQAxe++ in PID mode (autofanspeed: 2) accepts autofanspeed: 0, ignores
+        // manualFanSpeed, and accepts rollback to autofanspeed: 2 confirmed by read-back.
+        let mut server = mockito::Server::new_async().await;
+        let before = json!({
+            "ASICModel": "BM1370",
+            "version": "v1.0.35",
+            "macAddr": "AA:BB:CC:DD:EE:02",
+            "hostname": "nerdqaxe12",
+            "autofanspeed": 2,
+            "fanspeed": 40,
+            "manualFanSpeed": 40
+        });
+        let partial = json!({
+            "ASICModel": "BM1370",
+            "version": "v1.0.35",
+            "macAddr": "AA:BB:CC:DD:EE:02",
+            "hostname": "nerdqaxe12",
+            "autofanspeed": 0,
+            "fanspeed": 40,
+            "manualFanSpeed": 40
+        });
+        let _get1 = server
+            .mock("GET", "/api/system/info")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(before.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let patch_manual = server
+            .mock("PATCH", "/api/system")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "autofanspeed": 0,
+                "manualFanSpeed": 75
+            })))
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let _get_partial = server
+            .mock("GET", "/api/system/info")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(partial.to_string())
+            .expect(3)
+            .create_async()
+            .await;
+        let patch_rollback = server
+            .mock("PATCH", "/api/system")
+            .match_body(mockito::Matcher::Json(json!({ "autofanspeed": 2 })))
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let _get_restored = server
+            .mock("GET", "/api/system/info")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(before.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = AxeOsClient::new(&server.url())?
+            .with_retry_delay(Duration::ZERO)
+            .require_cached_serial(Some("AA:BB:CC:DD:EE:02"));
+        let update = SettingsUpdate::fan_speed(75)?;
+        let outcome = client.write_settings(&update).await;
+
+        assert!(!outcome.is_updated());
+        patch_manual.assert_async().await;
+        patch_rollback.assert_async().await;
+        let auto_field = outcome
+            .fields
+            .iter()
+            .find(|f| f.key == "autofanspeed")
+            .expect("autofanspeed field present");
+        assert!(
+            auto_field
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("verified by read-back")),
+            "{auto_field:?}"
+        );
+
+        // 2. Legacy Bitaxe fixture (fanspeed key, autofanspeed: true -> normalized 1) where
+        // rollback PATCH answers 200 but read-back still shows autofanspeed: 0.
+        let mut s2 = mockito::Server::new_async().await;
+        let legacy_before = json!({
+            "ASICModel": "BM1368",
+            "version": "v2.13.0",
+            "macAddr": "AA:BB:CC:DD:EE:03",
+            "hostname": "bitaxe-legacy",
+            "autofanspeed": true,
+            "fanspeed": 40
+        });
+        let legacy_stuck = json!({
+            "ASICModel": "BM1368",
+            "version": "v2.13.0",
+            "macAddr": "AA:BB:CC:DD:EE:03",
+            "hostname": "bitaxe-legacy",
+            "autofanspeed": 0,
+            "fanspeed": 40
+        });
+        let _g1 = s2
+            .mock("GET", "/api/system/info")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(legacy_before.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let _p1 = s2
+            .mock("PATCH", "/api/system")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "autofanspeed": 0,
+                "fanspeed": 75
+            })))
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let _g_after = s2
+            .mock("GET", "/api/system/info")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(legacy_stuck.to_string())
+            .expect(4)
+            .create_async()
+            .await;
+        let p_rb = s2
+            .mock("PATCH", "/api/system")
+            .match_body(mockito::Matcher::Json(json!({ "autofanspeed": 1 })))
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let c2 = AxeOsClient::new(&s2.url())?
+            .with_retry_delay(Duration::ZERO)
+            .require_cached_serial(Some("AA:BB:CC:DD:EE:03"));
+        let out2 = c2.write_settings(&update).await;
+        assert!(!out2.is_updated());
+        p_rb.assert_async().await;
+        let auto2 = out2
+            .fields
+            .iter()
+            .find(|f| f.key == "autofanspeed")
+            .expect("autofanspeed field present");
+        assert!(
+            auto2
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("did not confirm")),
+            "{auto2:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rollback_skipped_when_readback_identity_mismatches() -> Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let before = json!({
+            "ASICModel": "BM1368",
+            "version": "v2.13.0",
+            "macAddr": "AA:BB:CC:DD:EE:04",
+            "hostname": "bitaxe-a",
+            "autofanspeed": 1,
+            "fanspeed": 40
+        });
+        let wrong_miner = json!({
+            "ASICModel": "BM1368",
+            "version": "v2.13.0",
+            "macAddr": "FF:FF:FF:FF:FF:FF",
+            "hostname": "bitaxe-b",
+            "autofanspeed": 0,
+            "fanspeed": 40
+        });
+        let _g1 = server
+            .mock("GET", "/api/system/info")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(before.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let patch_only_once = server
+            .mock("PATCH", "/api/system")
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let _g_wrong = server
+            .mock("GET", "/api/system/info")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(wrong_miner.to_string())
+            .expect(3)
+            .create_async()
+            .await;
+
+        let client = AxeOsClient::new(&server.url())?
+            .with_retry_delay(Duration::ZERO)
+            .require_cached_serial(Some("AA:BB:CC:DD:EE:04"));
+        let update = SettingsUpdate::fan_speed(75)?;
+        let outcome = client.write_settings(&update).await;
+
+        assert!(!outcome.is_updated());
+        // Must NOT send a second rollback PATCH to the mismatched miner!
+        patch_only_once.assert_async().await;
+        let auto_field = outcome
+            .fields
+            .iter()
+            .find(|f| f.key == "autofanspeed")
+            .expect("autofanspeed field present");
+        assert!(
+            auto_field
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("skipped autofanspeed rollback")),
+            "{auto_field:?}"
+        );
         Ok(())
     }
 
