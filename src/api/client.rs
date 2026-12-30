@@ -69,6 +69,8 @@ impl AxeOsClient {
     pub fn with_timeout(ip_address: &str, timeout: Duration) -> Result<Self> {
         let base_url = if ip_address.starts_with("http://") || ip_address.starts_with("https://") {
             ip_address.to_string()
+        } else if let Ok(v6) = ip_address.parse::<std::net::Ipv6Addr>() {
+            format!("http://[{v6}]")
         } else {
             format!("http://{ip_address}")
         };
@@ -82,7 +84,9 @@ impl AxeOsClient {
             // Following a redirect would take requests, passwords included, to a host the user
             // did not choose.
             .redirect(Policy::none())
-            .user_agent("axectl/0.1.0")
+            // Targets are always local LAN miners; never leak credentials via HTTP_PROXY.
+            .no_proxy()
+            .user_agent(concat!("axectl/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("Failed to create HTTP client")?;
 
@@ -414,6 +418,15 @@ mod tests {
     }
 
     #[test]
+    fn test_ipv6_address_is_bracketed() -> Result<()> {
+        let client = AxeOsClient::new("fd00::1")?;
+        assert_eq!(client.base_url(), "http://[fd00::1]");
+        let client_loopback = AxeOsClient::new("::1")?;
+        assert_eq!(client_loopback.base_url(), "http://[::1]");
+        Ok(())
+    }
+
+    #[test]
     fn test_invalid_url() {
         let result = AxeOsClient::new("not a valid url");
         assert!(result.is_err());
@@ -705,7 +718,7 @@ mod tests {
 
         assert!(!client.health_check().await?);
         assert!(client.get_complete_device_info().await.is_err());
-        let update = SettingsUpdate::from_json_str(r#"{"wifiPass": "secret"}"#)?;
+        let update = SettingsUpdate::from_json_str(r#"{"wifiPass": "secret123"}"#)?;
         assert!(
             client
                 .patch_settings(&update.patch_body(&json!({}))?)

@@ -176,6 +176,10 @@ const INTEGER_KEYS: &[(&str, u64, u64)] = &[
     ("temptarget", 35, 75),
     ("pidTargetTemp", 35, 75),
     ("targetTemp", 35, 75),
+    // telemetry sampling interval in seconds (0 disables)
+    ("statsFrequency", 0, 86400),
+    // NerdQAxe++ VRM switching frequency in Hz
+    ("vrFrequency", 1, 100_000),
 ];
 
 /// Lowest fan percentage axectl sends. Many 4-wire fans stall below about 20 %. That is a rule of
@@ -306,6 +310,11 @@ impl SettingsUpdate {
         if fan_keys > 1 {
             problems.push("give the manual fan speed once ('fanspeed' or 'manualFanSpeed')".into());
         }
+        if clears_fallback && object.get("useFallbackStratum").is_some_and(is_truthy_flag) {
+            problems.push(
+                "cannot enable 'useFallbackStratum' while clearing 'fallbackStratumURL'".into(),
+            );
+        }
         // Otherwise the fan runs at whatever speed the device has stored, which can be 0.
         let manual = object
             .get("autofanspeed")
@@ -336,6 +345,60 @@ impl SettingsUpdate {
         let mut values = SettingsMap::new();
         values.insert("stratumUser".to_string(), json!(user));
         Self { values }
+    }
+
+    /// Build a payout-address rotation update from the device's current `/api/system/info`.
+    /// Updates `stratumUser` to `<new_address>.<hostname>` and, when a fallback pool user is
+    /// configured with a different Bitcoin address, updates `fallbackStratumUser` in the same
+    /// request. Fails closed if the hostname is missing/invalid or if a non-empty fallback user
+    /// does not start with a recognizable Bitcoin address (so callers do not silently report
+    /// success while the fallback pool keeps paying an old address or account).
+    pub fn for_payout_address(
+        current: &Value,
+        new_address: &str,
+    ) -> Result<(Self, String, Option<String>)> {
+        crate::api::address::ensure_payout_address(new_address)?;
+        let raw_hostname = current
+            .get("hostname")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                anyhow::anyhow!("the device did not report its hostname, nothing was sent")
+            })?;
+        let hostname = raw_hostname.trim();
+        if !is_hostname(hostname) {
+            bail!(
+                "the device reported an invalid hostname '{}', nothing was sent",
+                crate::api::clean_text(raw_hostname)
+            );
+        }
+        let primary_user = format!("{new_address}.{hostname}");
+        let mut map = serde_json::Map::new();
+        map.insert("stratumUser".to_string(), json!(primary_user));
+
+        let fallback_current = current_fallback_pool_user(current);
+        let mut fallback_user = None;
+        if let Some(fb) = fallback_current.filter(|s| !s.is_empty()) {
+            let (fb_addr, fb_worker) = fb
+                .split_once('.')
+                .map_or((fb, None), |(addr, worker)| (addr, Some(worker)));
+            if crate::api::address::ensure_payout_address(fb_addr).is_err() {
+                bail!(
+                    "fallback pool user '{}' is not a Bitcoin address; update primary and fallback pools explicitly with update-settings, nothing was sent",
+                    crate::api::clean_text(fb)
+                );
+            }
+            if !same_payout_address(fb_addr, new_address) {
+                let new_fb = match fb_worker.map(str::trim).filter(|w| !w.is_empty()) {
+                    Some(worker) => format!("{new_address}.{worker}"),
+                    None => new_address.to_string(),
+                };
+                map.insert("fallbackStratumUser".to_string(), json!(new_fb));
+                fallback_user = Some(new_fb);
+            }
+        }
+
+        let update = Self::from_value(&Value::Object(map))?;
+        Ok((update, primary_user, fallback_user))
     }
 
     /// Switch to manual fan control at a fixed percentage.
@@ -468,6 +531,18 @@ impl SettingsUpdate {
                     .collect();
                 body.insert("pools".to_string(), Value::Array(pools));
             }
+        }
+        if dialect.pools_array
+            && let Some(primary_idx) = self.values.get("primaryPoolIndex").and_then(Value::as_u64)
+            && !slot_has_pool_url(
+                primary_idx,
+                info,
+                body.get("pools").and_then(Value::as_array),
+            )
+        {
+            bail!(
+                "primaryPoolIndex {primary_idx} has no configured stratumURL in device info or this update, nothing was sent"
+            );
         }
         Ok(Value::Object(body))
     }
@@ -662,8 +737,37 @@ fn check_value(key: &str, value: &Value) -> Option<String> {
             max = FREQUENCY_MHZ.end()
         ));
     }
-    if key == "overheat_mode" && !(value.is_boolean() || value.as_u64().is_some_and(|v| v <= 1)) {
-        return Some("'overheat_mode' must be true/false, 0 or 1".to_string());
+    if matches!(
+        key,
+        "overheat_mode"
+            | "invertfanpolarity"
+            | "autofanpolarity"
+            | "overclockEnabled"
+            | "otaButtonRequired"
+            | "useFallbackStratum"
+    ) && !is_bool_or_flag(value)
+    {
+        return Some(format!("'{key}' must be true/false, 0 or 1"));
+    }
+    if key == "ssid"
+        && !value
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 32)
+    {
+        return Some("'ssid' must be 1 to 32 bytes".to_string());
+    }
+    if key == "wifiPass"
+        && !value
+            .as_str()
+            .is_some_and(|s| s.is_empty() || (8..=63).contains(&s.chars().count()))
+    {
+        return Some("'wifiPass' must be empty (open network) or 8 to 63 characters".to_string());
+    }
+    if key == "hostname" && !value.as_str().is_some_and(is_hostname) {
+        return Some(
+            "'hostname' must be 1 to 32 ASCII letters, digits or '-' (optional .local suffix)"
+                .to_string(),
+        );
     }
     if matches!(key, "primaryPoolIndex" | "secondaryPoolIndex") && value.as_u64().is_none() {
         return Some(format!("'{key}' must be a non-negative whole number"));
@@ -694,6 +798,82 @@ fn check_value(key: &str, value: &Value) -> Option<String> {
         return check_entries(key, value);
     }
     None
+}
+
+fn is_bool_or_flag(value: &Value) -> bool {
+    value.is_boolean() || value.as_u64().is_some_and(|v| v <= 1)
+}
+
+fn is_truthy_flag(value: &Value) -> bool {
+    value == &json!(true) || value == &json!(1)
+}
+
+/// Valid hostname label (1-32 ASCII letters, digits or `-`, not starting/ending with `-`),
+/// with an optional `.local` suffix that AxeOS accepts and strips.
+fn is_hostname(host: &str) -> bool {
+    let label = host.strip_suffix(".local").unwrap_or(host);
+    !label.is_empty()
+        && label.len() <= 32
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn same_payout_address(a: &str, b: &str) -> bool {
+    let a_bech32 = a.to_ascii_lowercase();
+    let b_bech32 = b.to_ascii_lowercase();
+    if a_bech32.starts_with("bc1") || a_bech32.starts_with("tb1") || a_bech32.starts_with("bcrt1") {
+        a_bech32 == b_bech32
+    } else {
+        a == b
+    }
+}
+
+/// Current fallback pool user reported in `/api/system/info`, preferring the secondary `pools[]`
+/// slot on AxeOS v2.15+ (unless primary and secondary point to the same slot) and falling back
+/// to flat `fallbackStratumUser`.
+fn current_fallback_pool_user(info: &Value) -> Option<&str> {
+    if let Some(pools) = info.get("pools").and_then(Value::as_array) {
+        let primary_idx = info
+            .get("primaryPoolIndex")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let secondary_idx = info
+            .get("secondaryPoolIndex")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        if secondary_idx == primary_idx {
+            return None;
+        }
+        if let Some(user) = pools
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_u64) == Some(secondary_idx))
+            .and_then(|p| p.get("stratumUser"))
+            .and_then(Value::as_str)
+        {
+            return Some(user);
+        }
+    }
+    info.get("fallbackStratumUser").and_then(Value::as_str)
+}
+
+fn slot_has_pool_url(index: u64, info: &Value, updated_pools: Option<&Vec<Value>>) -> bool {
+    fn slot_url(pools: &[Value], index: u64) -> Option<&Value> {
+        pools
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_u64) == Some(index))
+            .and_then(|p| p.get("stratumURL"))
+    }
+    if let Some(outgoing_url) = updated_pools.and_then(|p| slot_url(p, index)) {
+        return outgoing_url.as_str().is_some_and(is_pool_url);
+    }
+    info.get("pools")
+        .and_then(Value::as_array)
+        .and_then(|p| slot_url(p, index))
+        .and_then(Value::as_str)
+        .is_some_and(is_pool_url)
 }
 
 /// A host, with or without a scheme and port.
@@ -1251,7 +1431,7 @@ mod tests {
         let update = SettingsUpdate::from_json_str(
             r#"{"stratumURL": "pool.example.com", "stratumPort": 3333, "stratumUser": "bc1q.w",
                 "stratumPassword": "x", "fallbackStratumURL": "b.example.com", "ssid": "net",
-                "wifiPass": "secret", "hostname": "miner", "frequency": 525, "coreVoltage": 1150,
+                "wifiPass": "secret123", "hostname": "miner", "frequency": 525, "coreVoltage": 1150,
                 "autofanspeed": false, "fanspeed": 80, "overheat_temp": 70}"#,
         )?;
         assert_eq!(update.values().len(), 13);
@@ -1693,11 +1873,129 @@ mod tests {
     #[test]
     fn test_redacted_hides_secrets() -> Result<()> {
         let update = SettingsUpdate::from_json_str(
-            r#"{"wifiPass": "hunter2", "stratumPassword": "x", "ssid": "net"}"#,
+            r#"{"wifiPass": "hunter22", "stratumPassword": "x", "ssid": "net"}"#,
         )?;
         let shown = update.redacted().to_string();
         assert!(!shown.contains("hunter2"));
         assert!(shown.contains("net"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_for_payout_address_rotates_fallback_and_refuses_non_address_fallback() -> Result<()> {
+        let old_addr = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        let new_addr = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+
+        // Flat firmware with fallback paying old address: rotates both primary and fallback.
+        let mut flat = nerdqaxe_info();
+        flat["fallbackStratumUser"] = json!(format!("{old_addr}.nerdqaxe12"));
+        let (update, primary, fallback) = SettingsUpdate::for_payout_address(&flat, new_addr)?;
+        assert_eq!(primary, format!("{new_addr}.nerdqaxe12"));
+        assert_eq!(
+            fallback.as_deref(),
+            Some(format!("{new_addr}.nerdqaxe12").as_str())
+        );
+        assert_eq!(update.values()["stratumUser"], json!(primary));
+        assert_eq!(
+            update.values()["fallbackStratumUser"],
+            json!(format!("{new_addr}.nerdqaxe12"))
+        );
+
+        // AxeOS v2.15+ pools array with secondary slot paying old address: updates both slots.
+        let mut axeos = axeos_pools_info();
+        axeos["pools"][1]["stratumUser"] = json!(format!("{old_addr}.backup"));
+        let (update, _, fallback) = SettingsUpdate::for_payout_address(&axeos, new_addr)?;
+        assert_eq!(
+            fallback.as_deref(),
+            Some(format!("{new_addr}.backup").as_str())
+        );
+        let body = update.patch_body(&axeos)?;
+        let pools = body["pools"].as_array().unwrap();
+        assert_eq!(pools.len(), 2);
+        assert_eq!(pools[0]["stratumUser"], json!(format!("{new_addr}.gamma")));
+        assert_eq!(pools[1]["stratumUser"], json!(format!("{new_addr}.backup")));
+
+        // Fallback already paying the new address: updates primary only.
+        flat["fallbackStratumUser"] = json!(format!("{new_addr}.nerdqaxe12"));
+        let (update, _, fallback) = SettingsUpdate::for_payout_address(&flat, new_addr)?;
+        assert!(fallback.is_none());
+        assert!(!update.values().contains_key("fallbackStratumUser"));
+
+        // Non-address fallback username (e.g. account name): refuses cleanly rather than guessing.
+        flat["fallbackStratumUser"] = json!("alice.worker1");
+        let err = SettingsUpdate::for_payout_address(&flat, new_addr)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("alice.worker1"), "{err}");
+
+        // Bare fallback address keeps the bare format (no worker suffix added).
+        flat["fallbackStratumUser"] = json!(old_addr);
+        let (update, _, fallback) = SettingsUpdate::for_payout_address(&flat, new_addr)?;
+        assert_eq!(fallback.as_deref(), Some(new_addr));
+        assert_eq!(update.values()["fallbackStratumUser"], json!(new_addr));
+
+        // Blank and malformed hostnames are refused before sending.
+        flat["fallbackStratumUser"] = json!("");
+        for bad_host in ["", "-bad", "miner 1"] {
+            flat["hostname"] = json!(bad_host);
+            assert!(
+                SettingsUpdate::for_payout_address(&flat, new_addr).is_err(),
+                "hostname {bad_host:?} must be refused"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_hardware_wifi_hostname_and_blank_pool_guards() -> Result<()> {
+        for bad in [
+            r#"{"invertfanpolarity": "yes"}"#,
+            r#"{"autofanpolarity": 2}"#,
+            r#"{"overclockEnabled": -1}"#,
+            r#"{"otaButtonRequired": "off"}"#,
+            r#"{"useFallbackStratum": 3}"#,
+            r#"{"vrFrequency": 0}"#,
+            r#"{"vrFrequency": "fast"}"#,
+            r#"{"statsFrequency": 999999}"#,
+        ] {
+            assert!(SettingsUpdate::from_json_str(bad).is_err(), "{bad}");
+        }
+        assert!(
+            SettingsUpdate::from_json_str(
+                r#"{"invertfanpolarity": 0, "autofanpolarity": true, "overclockEnabled": false,
+                "otaButtonRequired": 1, "vrFrequency": 15000, "statsFrequency": 60}"#
+            )
+            .is_ok()
+        );
+
+        for bad in [
+            r#"{"ssid": ""}"#,
+            r#"{"ssid": "123456789012345678901234567890123"}"#,
+            r#"{"wifiPass": "short"}"#,
+            r#"{"hostname": ""}"#,
+            r#"{"hostname": "-bad"}"#,
+            r#"{"hostname": "bad host"}"#,
+        ] {
+            assert!(SettingsUpdate::from_json_str(bad).is_err(), "{bad}");
+        }
+        assert!(SettingsUpdate::from_json_str(r#"{"wifiPass": ""}"#).is_ok());
+        assert!(SettingsUpdate::from_json_str(r#"{"hostname": "miner-01.local"}"#).is_ok());
+
+        assert!(
+            SettingsUpdate::from_json_str(
+                r#"{"fallbackStratumURL": "", "useFallbackStratum": true}"#
+            )
+            .is_err()
+        );
+        let axeos = axeos_pools_info();
+        let bad_slot = SettingsUpdate::from_json_str(r#"{"primaryPoolIndex": 5}"#)?;
+        assert!(bad_slot.patch_body(&axeos).is_err());
+        let good_slot = SettingsUpdate::from_json_str(r#"{"primaryPoolIndex": 1}"#)?;
+        assert!(good_slot.patch_body(&axeos).is_ok());
+        // Clearing a slot's URL in the same PATCH must not fall back to the old URL in info.
+        let cleared_slot =
+            SettingsUpdate::from_json_str(r#"{"primaryPoolIndex": 1, "fallbackStratumURL": ""}"#)?;
+        assert!(cleared_slot.patch_body(&axeos).is_err());
         Ok(())
     }
 }

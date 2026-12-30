@@ -257,6 +257,7 @@ impl DeviceCache {
         if let Some(cached) = self.devices.get_mut(device_id) {
             // Update embedded stats in device
             cached.device.stats = Some(stats.clone());
+            cached.device.status = DeviceStatus::Online;
             cached.device.last_seen = Utc::now();
 
             // Add to history (keep last 10 entries)
@@ -275,7 +276,10 @@ impl DeviceCache {
         if let Some(cached) = self.devices.get_mut(ip_address) {
             cached.last_probed = Utc::now();
             if success {
+                cached.device.status = DeviceStatus::Online;
                 cached.device.last_seen = Utc::now();
+            } else {
+                cached.device.status = DeviceStatus::Offline;
             }
         }
         self.last_updated = Utc::now();
@@ -683,5 +687,53 @@ mod tests {
             });
         }
         assert_eq!(cache.device_count(), 2);
+    }
+
+    #[test]
+    fn test_failed_probe_marks_offline_and_stats_restore_online() {
+        let mut cache = DeviceCache::new();
+        let device = Device {
+            name: "miner1".to_string(),
+            ip_address: "192.168.1.50".to_string(),
+            device_type: DeviceType::BitaxeGamma,
+            serial_number: Some("AA:BB:CC:DD:EE:50".to_string()),
+            status: DeviceStatus::Online,
+            discovered_at: Utc::now(),
+            last_seen: Utc::now(),
+            stats: None,
+        };
+        cache.add_device(device);
+        assert_eq!(cache.get_devices_by_status(DeviceStatus::Online).len(), 1);
+
+        cache.mark_device_probed("192.168.1.50", false);
+        assert_eq!(cache.get_devices_by_status(DeviceStatus::Online).len(), 0);
+        assert_eq!(
+            cache.get_device("192.168.1.50").unwrap().device.status,
+            DeviceStatus::Offline
+        );
+
+        let stats = crate::api::DeviceStats {
+            timestamp: Utc::now(),
+            hashrate_mhs: 1000.0,
+            temperature_celsius: 55.0,
+            power_watts: 15.0,
+            fan_speed_rpm: 50,
+            shares_accepted: 10,
+            shares_rejected: 0,
+            uptime_seconds: 100,
+            pool_url: None,
+            wifi_rssi: None,
+            voltage: None,
+            frequency: None,
+            core_voltage_mv: None,
+            core_voltage_actual_mv: None,
+            pool_connected: Some(true),
+        };
+        cache.update_device_stats("192.168.1.50", stats);
+        assert_eq!(cache.get_devices_by_status(DeviceStatus::Online).len(), 1);
+        assert_eq!(
+            cache.get_device("192.168.1.50").unwrap().device.status,
+            DeviceStatus::Online
+        );
     }
 }

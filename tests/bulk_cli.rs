@@ -204,3 +204,272 @@ fn test_bulk_empty_and_restart_failures_exit_non_zero() -> Result<()> {
     assert_eq!(json["results"][0]["success"], false);
     Ok(())
 }
+
+#[test]
+fn test_bulk_update_bitcoin_address_rotates_fallback_and_refuses_non_address() -> Result<()> {
+    use axectl::{Device, DeviceCache, DeviceStatus, DeviceType};
+    use chrono::Utc;
+
+    let old_addr = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    let new_addr = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+
+    // Device with a Bitcoin address fallback pool: both primary and fallback rotate.
+    let mut server = mockito::Server::new();
+    let before = serde_json::json!({
+        "ASICModel": "BM1370",
+        "deviceModel": "NerdQAxe++",
+        "version": "v1.0.35",
+        "macAddr": "AA:BB:CC:DD:EE:02",
+        "hostname": "nerdqaxe12",
+        "stratumURL": "pool.example.com",
+        "stratumPort": 3333,
+        "stratumUser": format!("{old_addr}.nerdqaxe12"),
+        "fallbackStratumURL": "backup.example.com",
+        "fallbackStratumPort": 3333,
+        "fallbackStratumUser": format!("{old_addr}.nerdqaxe12"),
+        "frequency": 600,
+        "voltage": 12000.0,
+        "fanspeed": 50,
+        "temp": 55.0,
+        "power": 80.0,
+        "hashRate": 4800.0,
+        "uptimeSeconds": 1000,
+        "sharesAccepted": 100,
+        "sharesRejected": 0
+    });
+    let mut after = before.clone();
+    after["stratumUser"] = serde_json::json!(format!("{new_addr}.nerdqaxe12"));
+    after["fallbackStratumUser"] = serde_json::json!(format!("{new_addr}.nerdqaxe12"));
+
+    let _get_before = server
+        .mock("GET", "/api/system/info")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(before.to_string())
+        .expect(1)
+        .create();
+    let patch_mock = server
+        .mock("PATCH", "/api/system")
+        .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+            "stratumUser": format!("{new_addr}.nerdqaxe12"),
+            "fallbackStratumUser": format!("{new_addr}.nerdqaxe12")
+        })))
+        .with_status(200)
+        .expect(1)
+        .create();
+    let _get_after = server
+        .mock("GET", "/api/system/info")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(after.to_string())
+        .expect(1)
+        .create();
+
+    let cache_dir = tempfile::tempdir()?;
+    let mut cache = DeviceCache::new();
+    cache.add_device(Device {
+        name: "nerdqaxe12".to_string(),
+        ip_address: server.host_with_port(),
+        device_type: DeviceType::NerdqaxePlus,
+        serial_number: Some("AA:BB:CC:DD:EE:02".to_string()),
+        status: DeviceStatus::Online,
+        discovered_at: Utc::now(),
+        last_seen: Utc::now(),
+        stats: None,
+    });
+    cache.save(cache_dir.path())?;
+
+    let out = Command::new(env!("CARGO_BIN_EXE_axectl"))
+        .args(["--no-color", "--cache-dir"])
+        .arg(cache_dir.path())
+        .args([
+            "bulk",
+            "update-bitcoin-address",
+            new_addr,
+            "--all",
+            "--force",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "stdout: {}
+stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    patch_mock.assert();
+
+    // Device with a non-address fallback user: refused before sending any PATCH, non-zero exit.
+    let mut bad_server = mockito::Server::new();
+    let mut bad_info = before.clone();
+    bad_info["fallbackStratumUser"] = serde_json::json!("alice.worker1");
+    let _bad_get = bad_server
+        .mock("GET", "/api/system/info")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(bad_info.to_string())
+        .create();
+    let bad_patch = bad_server.mock("PATCH", "/api/system").expect(0).create();
+
+    let bad_cache_dir = tempfile::tempdir()?;
+    let mut bad_cache = DeviceCache::new();
+    bad_cache.add_device(Device {
+        name: "nerdqaxe12".to_string(),
+        ip_address: bad_server.host_with_port(),
+        device_type: DeviceType::NerdqaxePlus,
+        serial_number: Some("AA:BB:CC:DD:EE:02".to_string()),
+        status: DeviceStatus::Online,
+        discovered_at: Utc::now(),
+        last_seen: Utc::now(),
+        stats: None,
+    });
+    bad_cache.save(bad_cache_dir.path())?;
+
+    let out = Command::new(env!("CARGO_BIN_EXE_axectl"))
+        .args(["--no-color", "--cache-dir"])
+        .arg(bad_cache_dir.path())
+        .args([
+            "bulk",
+            "update-bitcoin-address",
+            new_addr,
+            "--all",
+            "--force",
+        ])
+        .output()?;
+    assert!(
+        !out.status.success(),
+        "must fail when fallback user is not an address"
+    );
+    bad_patch.assert();
+
+    // Device returns 200 on PATCH but read-back still reports the old fallback user:
+    // command must fail non-zero and must not report fallback_pool_user as applied.
+    let mut stale_server = mockito::Server::new();
+    let mut stale_after = before.clone();
+    stale_after["stratumUser"] = serde_json::json!(format!("{new_addr}.nerdqaxe12"));
+    // fallbackStratumUser intentionally stays at old_addr!
+    let _stale_get1 = stale_server
+        .mock("GET", "/api/system/info")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(before.to_string())
+        .expect(1)
+        .create();
+    let stale_patch = stale_server
+        .mock("PATCH", "/api/system")
+        .with_status(200)
+        .expect(1)
+        .create();
+    let _stale_get2 = stale_server
+        .mock("GET", "/api/system/info")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(stale_after.to_string())
+        .expect(1)
+        .create();
+
+    let stale_cache_dir = tempfile::tempdir()?;
+    let mut stale_cache = DeviceCache::new();
+    stale_cache.add_device(Device {
+        name: "nerdqaxe12".to_string(),
+        ip_address: stale_server.host_with_port(),
+        device_type: DeviceType::NerdqaxePlus,
+        serial_number: Some("AA:BB:CC:DD:EE:02".to_string()),
+        status: DeviceStatus::Online,
+        discovered_at: Utc::now(),
+        last_seen: Utc::now(),
+        stats: None,
+    });
+    stale_cache.save(stale_cache_dir.path())?;
+
+    let out = Command::new(env!("CARGO_BIN_EXE_axectl"))
+        .args(["--format", "json", "--no-color", "--cache-dir"])
+        .arg(stale_cache_dir.path())
+        .args([
+            "bulk",
+            "update-bitcoin-address",
+            new_addr,
+            "--all",
+            "--force",
+        ])
+        .output()?;
+    assert!(
+        !out.status.success(),
+        "must exit non-zero when read-back keeps old fallback pool user"
+    );
+    stale_patch.assert();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["results"][0]["success"], false);
+    assert!(
+        report["results"][0].get("fallback_pool_user").is_none(),
+        "unverified fallback_pool_user must not be emitted: {report}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_unconfirmed_bulk_and_conflicting_all_flags_fail() -> Result<()> {
+    use axectl::{Device, DeviceCache, DeviceStatus, DeviceType};
+    use chrono::Utc;
+
+    let mut server = mockito::Server::new();
+    let restart_mock = server
+        .mock("POST", "/api/system/restart")
+        .expect(0)
+        .create();
+    let cache_dir = tempfile::tempdir()?;
+    let mut cache = DeviceCache::new();
+    cache.add_device(Device {
+        name: "nerdqaxe12".to_string(),
+        ip_address: server.host_with_port(),
+        device_type: DeviceType::NerdqaxePlus,
+        serial_number: Some("AA:BB:CC:DD:EE:02".to_string()),
+        status: DeviceStatus::Online,
+        discovered_at: Utc::now(),
+        last_seen: Utc::now(),
+        stats: None,
+    });
+    cache.save(cache_dir.path())?;
+
+    // Non-interactive stdin without --force must exit non-zero and send nothing.
+    let out = Command::new(env!("CARGO_BIN_EXE_axectl"))
+        .args(["--no-color", "--cache-dir"])
+        .arg(cache_dir.path())
+        .args(["bulk", "restart", "--all"])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    assert!(
+        !out.status.success(),
+        "unconfirmed bulk restart must exit non-zero"
+    );
+
+    // --all must conflict with --device-type and --ip-address.
+    let out = Command::new(env!("CARGO_BIN_EXE_axectl"))
+        .args(["--no-color", "--cache-dir"])
+        .arg(cache_dir.path())
+        .args([
+            "bulk",
+            "restart",
+            "--all",
+            "--device-type",
+            "nerdqaxe-plus",
+            "--force",
+        ])
+        .output()?;
+    assert!(
+        !out.status.success(),
+        "--all with --device-type must be rejected"
+    );
+    restart_mock.assert();
+
+    // Non-finite and non-positive alert thresholds must be rejected.
+    for bad in ["nan", "0", "-5", "inf"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_axectl"))
+            .args(["--no-color", "--cache-dir"])
+            .arg(cache_dir.path())
+            .args(["monitor", "--temp-alert", bad])
+            .output()?;
+        assert!(!out.status.success(), "--temp-alert {bad} must be rejected");
+    }
+    Ok(())
+}

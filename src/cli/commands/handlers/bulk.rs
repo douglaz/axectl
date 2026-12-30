@@ -10,7 +10,7 @@ use crate::cache::DeviceCache;
 use crate::cli::commands::{BulkAction, OutputFormat};
 use crate::output::{print_error, print_info, print_json, print_success, print_warning};
 use anyhow::{Result, bail};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
 pub async fn bulk(
@@ -191,15 +191,19 @@ pub async fn bulk(
         }
         eprintln!();
 
+        if !io::stdin().is_terminal() {
+            bail!("Not confirmed: stdin is not a terminal; pass --force to confirm this change");
+        }
+
         eprint!("Continue? [y/N]: ");
-        io::stdout().flush()?;
+        io::stderr().flush()?;
 
         let mut input = String::new();
         io::stdin().read_line(&mut input)?;
 
         if !input.trim().eq_ignore_ascii_case("y") {
             print_info("Operation cancelled.", color);
-            return Ok(());
+            bail!("Not confirmed, nothing was sent");
         }
     }
 
@@ -332,9 +336,13 @@ async fn execute_restart(
     let mut failed = 0usize;
 
     for device in devices {
-        let client = AxeOsClient::new(&device.ip_address)?
-            .require_cached_serial(device.serial_number.as_deref());
-        let message = command_error(client.restart_system().await);
+        let message = match AxeOsClient::new(&device.ip_address) {
+            Ok(client) => {
+                let client = client.require_cached_serial(device.serial_number.as_deref());
+                command_error(client.restart_system().await)
+            }
+            Err(e) => Some(format!("{e:#}")),
+        };
         let success = message.is_none();
         if !success {
             failed += 1;
@@ -429,17 +437,25 @@ async fn write_to_devices(
 ) -> Result<Vec<DeviceWrite>> {
     let mut results = Vec::new();
     for device in targets.devices {
-        let client = AxeOsClient::new(&device.ip_address)?
-            .require_cached_serial(device.serial_number.as_deref());
-        let outcome = client.write_settings(update).await;
-        let result = DeviceWrite::new(
-            &client,
-            &device.name,
-            &device.ip_address,
-            outcome,
-            targets.restart,
-        )
-        .await;
+        let result = match AxeOsClient::new(&device.ip_address) {
+            Ok(client) => {
+                let client = client.require_cached_serial(device.serial_number.as_deref());
+                let outcome = client.write_settings(update).await;
+                DeviceWrite::new(
+                    &client,
+                    &device.name,
+                    &device.ip_address,
+                    outcome,
+                    targets.restart,
+                )
+                .await
+            }
+            Err(e) => DeviceWrite::device_error(
+                &device.name,
+                &device.ip_address,
+                &format!("invalid device address, nothing was sent: {e:#}"),
+            ),
+        };
         if format == OutputFormat::Text {
             result.print_text(color);
         }
@@ -533,8 +549,10 @@ async fn execute_wifi_scan(devices: &[Device], format: OutputFormat, color: bool
     let mut results = Vec::new();
 
     for device in devices {
-        let client = AxeOsClient::new(&device.ip_address)?;
-        let result = client.scan_wifi().await;
+        let result = match AxeOsClient::new(&device.ip_address) {
+            Ok(client) => client.scan_wifi().await,
+            Err(e) => Err(e),
+        };
 
         match result {
             Ok(scan_response) => {
@@ -615,8 +633,10 @@ async fn execute_show_config(devices: &[Device], format: OutputFormat, color: bo
     let mut configs = Vec::new();
 
     for device in devices {
-        let client = AxeOsClient::new(&device.ip_address)?;
-        let result = client.get_system_info().await;
+        let result = match AxeOsClient::new(&device.ip_address) {
+            Ok(client) => client.get_system_info().await,
+            Err(e) => Err(e),
+        };
 
         match result {
             Ok(config) => {
@@ -709,36 +729,53 @@ async fn execute_update_bitcoin_address(
     let mut results = Vec::new();
 
     for device in devices {
-        let client = AxeOsClient::new(&device.ip_address)?
-            .require_cached_serial(device.serial_number.as_deref());
+        let result = match AxeOsClient::new(&device.ip_address) {
+            Ok(client) => {
+                let client = client.require_cached_serial(device.serial_number.as_deref());
+                // The current settings give the hostname and any configured fallback pool user.
+                let (outcome, pool_user, fallback_pool_user) =
+                    match client.get_info_json_retrying().await {
+                        Ok(current) => {
+                            match SettingsUpdate::for_payout_address(&current, bitcoin_address) {
+                                Ok((update, pool_user, fallback_pool_user)) => (
+                                    client.write_settings_with_current(&current, &update).await,
+                                    Some(pool_user),
+                                    fallback_pool_user,
+                                ),
+                                Err(e) => (WriteOutcome::error(format!("{e:#}")), None, None),
+                            }
+                        }
+                        Err(e) => (
+                            WriteOutcome::error(format!(
+                                "failed to get device configuration, nothing was sent: {e:#}"
+                            )),
+                            None,
+                            None,
+                        ),
+                    };
 
-        // The current settings give the hostname for the worker name.
-        let (outcome, pool_user) = match client.get_info_json_retrying().await {
-            Ok(current) => match current.get("hostname").and_then(|h| h.as_str()) {
-                Some(hostname) => {
-                    let pool_user = format!("{bitcoin_address}.{hostname}");
-                    let update = SettingsUpdate::pool_user(&pool_user);
-                    (
-                        client.write_settings_with_current(&current, &update).await,
-                        Some(pool_user),
-                    )
+                let fallback_verified = fallback_pool_user.filter(|_| {
+                    outcome.fields.iter().any(|f| {
+                        f.key == "fallbackStratumUser"
+                            && f.result == crate::api::settings::FieldResult::Applied
+                    })
+                });
+                let mut write =
+                    DeviceWrite::new(&client, &device.name, &device.ip_address, outcome, restart)
+                        .await
+                        .with_extra("pool_user", serde_json::json!(pool_user));
+                if let Some(fb) = fallback_verified {
+                    write = write.with_extra("fallback_pool_user", serde_json::json!(fb));
                 }
-                None => (
-                    WriteOutcome::error("the device did not report its hostname, nothing was sent"),
-                    None,
-                ),
-            },
-            Err(e) => (
-                WriteOutcome::error(format!(
-                    "failed to get device configuration, nothing was sent: {e:#}"
-                )),
-                None,
-            ),
+                write
+            }
+            Err(e) => DeviceWrite::device_error(
+                &device.name,
+                &device.ip_address,
+                &format!("invalid device address, nothing was sent: {e:#}"),
+            )
+            .with_extra("pool_user", serde_json::Value::Null),
         };
-
-        let result = DeviceWrite::new(&client, &device.name, &device.ip_address, outcome, restart)
-            .await
-            .with_extra("pool_user", serde_json::json!(pool_user));
         if format == OutputFormat::Text {
             result.print_text(color);
         }

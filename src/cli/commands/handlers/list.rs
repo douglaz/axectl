@@ -143,6 +143,8 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
     // Devices to poll, by address. The watch keeps a device it selected once, so its alerts do not
     // depend on the cache file any more.
     let mut watched: BTreeMap<String, Device> = BTreeMap::new();
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
     loop {
         // Perform discovery if requested
@@ -253,7 +255,10 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
             if !args.watch {
                 return Ok(());
             }
-            sleep(Duration::from_secs(args.interval)).await;
+            tokio::select! {
+                _ = &mut ctrl_c => break,
+                _ = sleep(Duration::from_secs(args.interval)) => {}
+            }
             continue;
         }
 
@@ -290,16 +295,23 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
                             Ok(Ok(stats)) => {
                                 // Check for alerts if in watch mode
                                 if watch {
-                                    // Temperature alert
-                                    if let Some(temp_threshold) = temp_alert
-                                        && stats.temperature_celsius > temp_threshold
-                                    {
-                                        local_alerts.push(format!(
-                                            "🌡️ {} temperature alert: {:.1}°C > {:.1}°C",
-                                            device_clone.name,
-                                            stats.temperature_celsius,
-                                            temp_threshold
-                                        ));
+                                    // Temperature alert (including dead/faulted sensor readings)
+                                    if let Some(temp_threshold) = temp_alert {
+                                        if !stats.temperature_celsius.is_finite()
+                                            || stats.temperature_celsius <= 0.0
+                                        {
+                                            local_alerts.push(format!(
+                                                "🌡️ {} temperature sensor fault: {:.1}°C",
+                                                device_clone.name, stats.temperature_celsius
+                                            ));
+                                        } else if stats.temperature_celsius > temp_threshold {
+                                            local_alerts.push(format!(
+                                                "🌡️ {} temperature alert: {:.1}°C > {:.1}°C",
+                                                device_clone.name,
+                                                stats.temperature_celsius,
+                                                temp_threshold
+                                            ));
+                                        }
                                     }
 
                                     // Hashrate drop alert
@@ -359,8 +371,15 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
                 })
                 .collect();
 
-            // Execute all stats collection in parallel
-            let results = join_all(stats_futures).await;
+            // Execute all stats collection in parallel (interruptible by Ctrl-C in watch mode)
+            let results = if args.watch {
+                tokio::select! {
+                    _ = &mut ctrl_c => break,
+                    results = join_all(stats_futures) => results,
+                }
+            } else {
+                join_all(stats_futures).await
+            };
 
             // Process results
             for (device, stats_opt, device_alerts) in results {
@@ -806,7 +825,10 @@ pub async fn list(args: ListArgs<'_>) -> Result<()> {
                 args.color,
             );
         }
-        sleep(Duration::from_secs(args.interval)).await;
+        tokio::select! {
+            _ = &mut ctrl_c => break,
+            _ = sleep(Duration::from_secs(args.interval)) => {}
+        }
     }
 
     Ok(())

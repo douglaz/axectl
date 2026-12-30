@@ -351,16 +351,16 @@ pub fn axeos_v2_15_info() -> Value {
         "isUsingFallbackStratum": 0,
         "stratumURL": "pool.example.com",
         "stratumPort": 3333,
-        "stratumUser": "bc1qold.gamma",
+        "stratumUser": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa.gamma",
         "fallbackStratumURL": "backup.example.com",
         "fallbackStratumPort": 4444,
-        "fallbackStratumUser": "bc1qold.gamma"
+        "fallbackStratumUser": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa.gamma"
     });
     info["pools"] = json!([
         {"id": 0, "stratumProtocol": "v1", "stratumURL": "pool.example.com", "stratumPort": 3333,
-         "stratumUser": "bc1qold.gamma", "stratumPassword": "*****", "stratumTLS": 0},
+         "stratumUser": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa.gamma", "stratumPassword": "*****", "stratumTLS": 0},
         {"id": 1, "stratumProtocol": "v1", "stratumURL": "backup.example.com", "stratumPort": 4444,
-         "stratumUser": "bc1qold.gamma", "stratumPassword": "*****", "stratumTLS": 0}
+         "stratumUser": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa.gamma", "stratumPassword": "*****", "stratumTLS": 0}
     ]);
     info
 }

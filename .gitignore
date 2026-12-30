@@ -29,3 +29,5 @@ Thumbs.db
 # Local development files
 CLAUDE.local.md
 .claude/
+test-cache/
+/result

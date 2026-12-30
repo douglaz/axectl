@@ -567,31 +567,39 @@ impl AxectlMcpServer {
                 }
             };
 
-            // Get device's hostname
+            // Get current info for hostname and any configured fallback pool user.
             match client.get_info_json_retrying().await {
-                Ok(current) => {
-                    let Some(hostname) = current.get("hostname").and_then(|h| h.as_str()) else {
+                Ok(current) => match SettingsUpdate::for_payout_address(&current, &bitcoin_address)
+                {
+                    Ok((update, pool_user, fallback_pool_user)) => {
+                        let outcome = client.write_settings_with_current(&current, &update).await;
+                        let mut entry = serde_json::json!({
+                            "device": device.name,
+                            "success": outcome.is_updated(),
+                            "status": outcome.status,
+                            "pool_user": pool_user,
+                            "fields": outcome.fields,
+                            "restart_required_for": outcome.restart_required_for,
+                            "error": outcome.error,
+                        });
+                        if let Some(fb) = fallback_pool_user
+                            && outcome.fields.iter().any(|f| {
+                                f.key == "fallbackStratumUser"
+                                    && f.result == crate::api::settings::FieldResult::Applied
+                            })
+                        {
+                            entry["fallback_pool_user"] = serde_json::json!(fb);
+                        }
+                        results.push(entry);
+                    }
+                    Err(e) => {
                         results.push(serde_json::json!({
                             "device": device.name,
                             "success": false,
-                            "error": "Device did not report its hostname",
+                            "error": format!("{e:#}"),
                         }));
-                        continue;
-                    };
-                    // Construct pool_user with bitcoin_address.hostname format
-                    let pool_user = format!("{bitcoin_address}.{hostname}");
-                    let update = SettingsUpdate::pool_user(&pool_user);
-                    let outcome = client.write_settings_with_current(&current, &update).await;
-                    results.push(serde_json::json!({
-                        "device": device.name,
-                        "success": outcome.is_updated(),
-                        "status": outcome.status,
-                        "pool_user": pool_user,
-                        "fields": outcome.fields,
-                        "restart_required_for": outcome.restart_required_for,
-                        "error": outcome.error,
-                    }));
-                }
+                    }
+                },
                 Err(e) => {
                     results.push(serde_json::json!({
                         "device": device.name,
