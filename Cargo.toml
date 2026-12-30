@@ -32,7 +32,6 @@ flume = "0.12"
 # Time and utilities
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
-ctrlc = "3"
 dirs = "6"
 alphanumeric-sort = "1"
 sha2 = "0.11"
