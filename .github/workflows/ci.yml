@@ -17,7 +17,7 @@ permissions:
 
 # A new push to a pull request replaces its older run. Every other run has its own group.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -64,10 +64,10 @@ jobs:
       run: cargo fmt --all -- --check
 
     - name: Run clippy
-      run: cargo clippy --target x86_64-unknown-linux-musl --all-targets --all-features -- -D warnings
+      run: cargo clippy --locked --target x86_64-unknown-linux-musl --all-targets --all-features -- -D warnings
 
     - name: Build static binary
-      run: cargo build --release --target x86_64-unknown-linux-musl
+      run: cargo build --locked --release --target x86_64-unknown-linux-musl
 
     - name: Test static binary
       run: |
@@ -76,7 +76,7 @@ jobs:
         target/x86_64-unknown-linux-musl/release/axectl --version
 
     - name: Run tests
-      run: cargo test --target x86_64-unknown-linux-musl --verbose
+      run: cargo test --locked --target x86_64-unknown-linux-musl --verbose
 
     - name: Upload static binary artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -106,16 +106,16 @@ jobs:
       run: nix develop -c cargo fmt --all -- --check
 
     - name: Run clippy
-      run: nix develop -c cargo clippy --all-targets --all-features -- -D warnings
+      run: nix develop -c cargo clippy --locked --all-targets --all-features -- -D warnings
 
     - name: Build
-      run: nix develop -c cargo build --verbose
+      run: nix develop -c cargo build --locked --verbose
 
     - name: Run tests
-      run: nix develop -c cargo test --verbose
+      run: nix develop -c cargo test --locked --verbose
 
     - name: Run tests with all features
-      run: nix develop -c cargo test --all-features --verbose
+      run: nix develop -c cargo test --locked --all-features --verbose
 
   security-audit:
     name: Security Audit

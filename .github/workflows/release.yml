@@ -28,6 +28,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   prepare:
     name: Check Tag
     runs-on: ubuntu-latest
@@ -56,10 +59,14 @@ jobs:
           COMMIT="$GITHUB_SHA"
           TAGGED="$GITHUB_SHA"
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            # Release the tagged commit if the tag exists, else the selected branch.
-            # The last match is the commit, also for an annotated tag.
+            # CI and build provenance run on GITHUB_SHA, so an existing tag must point to the
+            # same commit (dispatch the workflow on the tag ref to release an existing tag).
             TAGGED="$(git ls-remote "$REPO_URL" "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk -v tag="refs/tags/$TAG" '$2 == tag || $2 == tag "^{}" { commit = $1 } END { print commit }')"
-            COMMIT="${TAGGED:-$GITHUB_SHA}"
+            if [ -n "$TAGGED" ] && [ "$TAGGED" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag $TAG points to $TAGGED, which differs from dispatched ref ($GITHUB_SHA). Dispatch on refs/tags/$TAG instead."
+              exit 1
+            fi
+            COMMIT="$GITHUB_SHA"
           fi
         fi
         echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -195,12 +202,14 @@ jobs:
 
   create-release:
     name: Create Release
-    needs: [prepare, checksums]
+    needs: [ci, prepare, checksums]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
     - name: Checkout code
@@ -221,12 +230,20 @@ jobs:
         TAG: ${{ needs.prepare.outputs.tag }}
       run: |
         if [ -f CHANGELOG.md ]; then
-          echo "changelog<<EOF" >> $GITHUB_OUTPUT
-          sed -n "/^## \[${TAG}\]/,/^## \[/p" CHANGELOG.md | head -n -1 >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          DELIM="EOF_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "changelog<<${DELIM}" >> "$GITHUB_OUTPUT"
+          sed -n "/^## \[${TAG}\]/,/^## \[/p" CHANGELOG.md | head -n -1 >> "$GITHUB_OUTPUT"
+          echo "${DELIM}" >> "$GITHUB_OUTPUT"
         else
-          echo "changelog=Release ${TAG}" >> $GITHUB_OUTPUT
+          echo "changelog=Release ${TAG}" >> "$GITHUB_OUTPUT"
         fi
+
+    - name: Attest build provenance
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-path: |
+          dist/axectl-*.tar.gz
+          dist/axectl-*.zip
 
     # The release becomes public only after every file is uploaded.
     - name: Create Release
