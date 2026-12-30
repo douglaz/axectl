@@ -250,7 +250,20 @@ async fn monitor_async_impl(
     let (tx, mut rx) = mpsc::channel::<MonitorMessage>(100);
 
     // Spawn background discovery task if enabled
-    let _discovery_handle = if config.discover {
+    struct DiscoveryCleanup {
+        shutdown: Arc<AtomicBool>,
+        handle: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl Drop for DiscoveryCleanup {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    let discovery_handle = if config.discover {
         Some(tokio::spawn(run_discovery_loop(
             DiscoveryLoopContext {
                 discover_interval: config.discover_interval,
@@ -271,14 +284,21 @@ async fn monitor_async_impl(
     } else {
         None
     };
+    let _discovery_cleanup = DiscoveryCleanup {
+        shutdown: Arc::clone(&shutdown),
+        handle: discovery_handle,
+    };
 
-    // Main monitoring loop
+    // Main monitoring loop with a single pinned Ctrl-C future so signals arriving mid-poll
+    // are never dropped and CleanupGuard always restores the terminal.
     let mut monitor_timer = interval(Duration::from_secs(config.interval));
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
     loop {
         tokio::select! {
-            // Check for shutdown signal with high priority
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut ctrl_c => {
+                shutdown.store(true, Ordering::SeqCst);
                 if matches!(config.format, OutputFormat::Text) {
                     print_info("\n✅ Shutting down gracefully...", config.color);
                 }
@@ -286,26 +306,34 @@ async fn monitor_async_impl(
             }
 
             _ = monitor_timer.tick() => {
-                // Check shutdown flag set by signal handler
-                if shutdown.load(Ordering::SeqCst) {
-                    if matches!(config.format, OutputFormat::Text) {
-                        print_info("\n✅ Shutting down gracefully...", config.color);
+                tokio::select! {
+                    _ = &mut ctrl_c => {
+                        shutdown.store(true, Ordering::SeqCst);
+                        if matches!(config.format, OutputFormat::Text) {
+                            print_info("\n✅ Shutting down gracefully...", config.color);
+                        }
+                        break;
                     }
-                    break;
+                    res = update_and_display(&state, &cache, cache_path, &config) => {
+                        res?;
+                    }
                 }
-
-                // Collect and display stats
-                update_and_display(
-                    &state,
-                    &cache,
-                    cache_path,
-                    &config,
-                ).await?;
             }
 
             Some(msg) = rx.recv() => {
                 if handle_monitor_message(&state, &config, msg).await {
-                    update_and_display(&state, &cache, cache_path, &config).await?;
+                    tokio::select! {
+                        _ = &mut ctrl_c => {
+                            shutdown.store(true, Ordering::SeqCst);
+                            if matches!(config.format, OutputFormat::Text) {
+                                print_info("\n✅ Shutting down gracefully...", config.color);
+                            }
+                            break;
+                        }
+                        res = update_and_display(&state, &cache, cache_path, &config) => {
+                            res?;
+                        }
+                    }
                 }
             }
         }
@@ -559,14 +587,20 @@ async fn poll_devices(
         };
         match result {
             Ok(stats) => {
-                if let Some(threshold) = config.temp_alert
-                    && stats.temperature_celsius > threshold
-                {
-                    alert(format!(
-                        "🌡️ {name} temperature alert: {temp:.1}°C > {threshold:.1}°C",
-                        name = device.name,
-                        temp = stats.temperature_celsius,
-                    ));
+                if let Some(threshold) = config.temp_alert {
+                    if !stats.temperature_celsius.is_finite() || stats.temperature_celsius <= 0.0 {
+                        alert(format!(
+                            "🌡️ {name} temperature sensor fault: {temp:.1}°C",
+                            name = device.name,
+                            temp = stats.temperature_celsius,
+                        ));
+                    } else if stats.temperature_celsius > threshold {
+                        alert(format!(
+                            "🌡️ {name} temperature alert: {temp:.1}°C > {threshold:.1}°C",
+                            name = device.name,
+                            temp = stats.temperature_celsius,
+                        ));
+                    }
                 }
 
                 if let Some(threshold) = config.hashrate_alert
@@ -601,7 +635,12 @@ async fn poll_devices(
         }
     }
 
+    const MAX_STORED_ALERTS: usize = 100;
     state_guard.alerts.extend(alerts.clone());
+    if state_guard.alerts.len() > MAX_STORED_ALERTS {
+        let excess = state_guard.alerts.len() - MAX_STORED_ALERTS;
+        state_guard.alerts.drain(..excess);
+    }
     state_guard.alert_count += alerts.len();
 
     update_cache(&mut cache_guard, cache_path, |cache| {
